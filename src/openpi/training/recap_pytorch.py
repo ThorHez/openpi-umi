@@ -11,6 +11,7 @@ from pathlib import Path
 import random
 import shutil
 import tempfile
+import time
 from datetime import timedelta
 
 import numpy as np
@@ -24,6 +25,7 @@ from openpi.training.training_normalization import prepare_training_normalizatio
 
 
 PLATFORM_STAGE_PROGRESS_VALIDATION_VERSION = 1
+_PROGRESS_INTERVAL_SECONDS = 30
 
 
 _OBSERVATION_FIELDS = ({field.name for field in dataclasses.fields(observation_model.Observation)}
@@ -242,6 +244,7 @@ def _device(rank):
 def _log_metrics(config, values, step):
     if not all(math.isfinite(value) for value in values.values()):
         raise ValueError("NON_FINITE_METRIC: PyTorch ReCap 训练指标出现 NaN 或 Inf")
+    logging.info("训练指标 step=%d %s", step, " ".join(f"{key}={value:.6g}" for key, value in values.items()))
     print("VLA_EVENT:" + json.dumps({"type": "METRIC", "data": {**values, "step": step,
           "total_steps": config.num_train_steps}}, allow_nan=False), flush=True)
     if config.wandb_enabled:
@@ -260,6 +263,8 @@ def _train_rank(rank, world_size, config, rendezvous=None, worker_setup=None):
     torch.manual_seed(config.seed + rank)
     distributed = world_size > 1
     if distributed:
+        if rank == 0:
+            logging.info("正在初始化 PyTorch DDP，共 %d 个训练进程", world_size)
         torch.distributed.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=world_size,
                                              timeout=timedelta(minutes=30), device_id=device)
     try:
@@ -271,10 +276,21 @@ def _train_rank(rank, world_size, config, rendezvous=None, worker_setup=None):
 
 def _train(config, rank, world_size, device):
     stage = config.recap_training_stage
+    is_main = rank == 0
+    if is_main:
+        logging.info("正在准备 %s 训练数据，全局 batch %d，每进程 batch %d，数据加载进程 %d",
+                     stage, config.batch_size, config.batch_size // world_size, config.num_workers)
     loader, validation, data_configs = _training_loaders(config, rank, world_size)
     precision = config.pytorch_training_precision if device.type == "cuda" else "float32"
+    if is_main:
+        logging.info("数据加载器已就绪，正在构建 %s 模型，精度 %s", type(config.model).__name__, precision)
     module = recap.create_recap_model(config.model, stage, precision)
+    if is_main:
+        logging.info("模型结构\n%s", module)
+        logging.info("正在加载初始权重 %s", config.pytorch_weight_path)
     recap.load_recap_weights(module, config.pytorch_weight_path, stage)
+    if is_main:
+        logging.info("初始权重加载完成，正在移动模型到 %s", device)
     recap.configure_recap_trainable(module, config)
     module.to(device)
     module.gradient_checkpointing_enable()
@@ -286,11 +302,18 @@ def _train(config, rank, world_size, device):
     model = (torch.nn.parallel.DistributedDataParallel(module, device_ids=[rank], broadcast_buffers=False,
                                                        find_unused_parameters=True) if distributed else module)
     optim = build_optimizer(config, parameters)
-    if rank == 0:
+    if is_main:
+        logging.info("模型与优化器已就绪，可训练参数 %s / %s，优化器 %s，已启用梯度检查点",
+                     f"{sum(parameter.numel() for parameter in parameters):,}",
+                     f"{sum(parameter.numel() for parameter in module.parameters()):,}", type(optim).__name__)
         init_wandb(config, enabled=config.wandb_enabled)
+        logging.info("准备执行 %d 步训练，正在等待首个训练批次", config.num_train_steps)
     batches = _batches(loader)
+    last_progress_at = time.monotonic()
     for step in range(config.num_train_steps):
         batch = next(batches)
+        if is_main and step == 0:
+            logging.info("首个训练批次已就绪，开始计算训练步")
         lr = learning_rate(config.lr_schedule, step)
         for group in optim.param_groups:
             group["lr"] = lr
@@ -305,20 +328,27 @@ def _train(config, rank, world_size, device):
         evaluate = (stage in {"value", "stage_progress"} and config.val_ratio > 0
                     and (step % config.eval_interval == 0 or final))
         save = final or (step > 0 and step % config.save_interval == 0)
+        if is_main:
+            now = time.monotonic()
+            if step == 0 or final or now - last_progress_at >= _PROGRESS_INTERVAL_SECONDS:
+                logging.info("训练进度 已完成 %d/%d 步", step + 1, config.num_train_steps)
+                last_progress_at = now
         if log:
             metrics = torch.stack((loss.detach(), grad_norm.detach().float()))
             if distributed:
                 torch.distributed.all_reduce(metrics, op=torch.distributed.ReduceOp.AVG)
-        if rank == 0 and (log or evaluate):
+        if is_main and (log or evaluate):
             values = {"loss": float(metrics[0]), "grad_norm": float(metrics[1]), "learning_rate": lr} if log else {}
             if evaluate:
+                logging.info("开始验证 step=%d，最多 %d 批", step, config.eval_batches)
                 values["val_loss"] = _evaluate(module, validation, config, device)
             _log_metrics(config, values, step)
-        if rank == 0 and save:
+        if is_main and save:
+            logging.info("正在保存检查点 step=%d", step)
             save_checkpoint(config, module, optim, data_configs, step)
         if distributed and (evaluate or save):
             torch.distributed.barrier(device_ids=[rank])
-    if rank == 0 and config.wandb_enabled:
+    if is_main and config.wandb_enabled:
         import wandb
 
         wandb.finish()

@@ -1,4 +1,5 @@
 import json
+import logging
 from pathlib import Path
 import runpy
 from types import SimpleNamespace
@@ -35,19 +36,21 @@ class _TinyEstimatorOrPolicy(torch.nn.Module):
 
 
 @pytest.mark.parametrize(
-    ("stage", "val_ratio"), [("value", 0.2), ("stage_progress", 0.0), ("stage_progress", 0.2), ("offline_rl", 0.0)],
+    ("stage", "val_ratio", "steps"), [
+        ("value", 0.2, 1), ("stage_progress", 0.0, 1), ("stage_progress", 0.2, 3), ("offline_rl", 0.0, 1),
+    ],
 )
-def test_native_cpu_step_saves_safetensors_and_checkpoint_marker(stage, val_ratio, tmp_path, monkeypatch, capsys):
+def test_native_cpu_training_saves_checkpoint_and_reports_progress(stage, val_ratio, steps, tmp_path, monkeypatch, capsys, caplog):
     base = tmp_path / "base"
     base.mkdir()
     safetensors.torch.save_model(_TinyEstimatorOrPolicy(), str(base / "model.safetensors"))
     path = tmp_path / "run"
     path.mkdir()
     config = SimpleNamespace(model=SimpleNamespace(), recap_training_stage=stage, checkpoint_dir=path,
-        pytorch_weight_path=str(base),
+        pytorch_weight_path=str(base), batch_size=2, num_workers=0,
         pytorch_training_precision="float32", optimizer=optimizer.AdamW(), lr_schedule=optimizer.CosineDecaySchedule(
-            warmup_steps=0, peak_lr=0.1, decay_steps=10, decay_lr=0.01), num_train_steps=1, log_interval=1,
-        save_interval=1, eval_interval=1, eval_batches=1, val_ratio=val_ratio, seed=42,
+            warmup_steps=0, peak_lr=0.1, decay_steps=10, decay_lr=0.01), num_train_steps=steps, log_interval=100,
+        save_interval=10000, eval_interval=1000, eval_batches=1, val_ratio=val_ratio, seed=42,
         keep_period=None, wandb_enabled=False)
     sample = {"image": {}, "image_mask": {}, "state": torch.ones(2, 1),
               "actions": torch.zeros(2, 1, 1), "value_target": torch.zeros(2)}
@@ -57,19 +60,31 @@ def test_native_cpu_step_saves_safetensors_and_checkpoint_marker(stage, val_rati
     monkeypatch.setattr(recap_pytorch, "_training_loaders", lambda *_: (batches, batches if val_ratio else None, []))
     monkeypatch.setattr(recap_pytorch.recap, "create_recap_model", lambda *_: _TinyEstimatorOrPolicy())
     monkeypatch.setattr(recap_pytorch.recap, "configure_recap_trainable", lambda *_: None)
+    timestamps = iter((0, 1, 31, 32))
+    monkeypatch.setattr(recap_pytorch, "time", SimpleNamespace(monotonic=lambda: next(timestamps)))
 
-    recap_pytorch._train(config, 0, 1, torch.device("cpu"))
+    with caplog.at_level(logging.INFO):
+        recap_pytorch._train(config, 0, 1, torch.device("cpu"))
 
-    checkpoint = path / "0"
+    checkpoint = path / str(steps - 1)
     assert safetensors.torch.load_file(str(checkpoint / "model.safetensors"))["weight"].item() < 0.5
     assert (checkpoint / "optimizer.pt").is_file()
     assert (checkpoint / "assets").is_dir()
     assert json.loads((checkpoint / "recap_checkpoint.json").read_text()) == {
-        "schema_version": 1, "backend": "pytorch", "stage": stage, "step": 0,
+        "schema_version": 1, "backend": "pytorch", "stage": stage, "step": steps - 1,
     }
-    metrics = json.loads(capsys.readouterr().out.split("VLA_EVENT:", 1)[1])["data"]
-    assert metrics["step"] == 0 and metrics["loss"] > 0
-    assert ("val_loss" in metrics) == bool(val_ratio)
+    metrics = [json.loads(line.removeprefix("VLA_EVENT:"))["data"] for line in capsys.readouterr().out.splitlines()
+               if line.startswith("VLA_EVENT:")]
+    assert [metric["step"] for metric in metrics] == sorted({0, steps - 1})
+    assert metrics[0]["loss"] > 0
+    assert ("val_loss" in metrics[0]) == bool(val_ratio)
+    assert "模型结构\n_TinyEstimatorOrPolicy()" in caplog.text
+    assert "初始权重加载完成" in caplog.text
+    assert "首个训练批次已就绪" in caplog.text
+    assert f"已完成 {steps}/{steps} 步" in caplog.text
+    assert ("开始验证 step=0" in caplog.text) == bool(val_ratio)
+    if steps > 1:
+        assert "已完成 2/3 步" in caplog.text
 
 
 def test_stage_progress_validation_holds_out_complete_episodes(monkeypatch):
