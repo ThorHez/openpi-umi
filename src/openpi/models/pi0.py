@@ -209,6 +209,54 @@ class Pi0(_model.BaseModel):
         ar_mask = jnp.array(ar_mask)
         return tokens, input_mask, ar_mask, adarms_cond
 
+    def encode_prefix_cache(self, observation: _model.Observation) -> tuple[_gemma.KVCache, jax.Array, int]:
+        """Encode a preprocessed observation into the per-layer prefix KV cache.
+
+        The returned image token count identifies the leading prefix positions
+        produced by the vision encoder. Prompt tokens, including the discretized
+        state used by pi0.5, follow those image positions.
+        """
+        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
+        positions = jnp.cumsum(prefix_mask, axis=1) - 1
+        _, kv_cache = self.PaliGemma.llm(
+            [prefix_tokens, None],
+            mask=prefix_attn_mask,
+            positions=positions,
+        )
+        prompt_token_count = 0
+        if observation.tokenized_prompt is not None:
+            prompt_token_count = observation.tokenized_prompt.shape[1]
+        image_token_count = prefix_tokens.shape[1] - prompt_token_count
+        return kv_cache, prefix_mask, image_token_count
+
+    def velocity_from_prefix_cache(
+        self,
+        observation: _model.Observation,
+        noisy_actions: _model.Actions,
+        timestep: at.Float[at.Array, " b"],
+        prefix_mask: at.Bool[at.Array, "b p"],
+        prefix_cache: _gemma.KVCache,
+    ) -> _model.Actions:
+        """Run one action-expert velocity evaluation from a fixed prefix cache."""
+        suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
+            observation, noisy_actions, timestep
+        )
+        suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
+        prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
+        full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
+        positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+        (prefix_out, suffix_out), _ = self.PaliGemma.llm(
+            [None, suffix_tokens],
+            mask=full_attn_mask,
+            positions=positions,
+            kv_cache=prefix_cache,
+            adarms_cond=[None, adarms_cond],
+        )
+        if prefix_out is not None:
+            raise AssertionError("Cached suffix forward unexpectedly returned prefix outputs")
+        return self.action_out_proj(suffix_out[:, -self.action_horizon :])
+
     @override
     def compute_loss(
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False

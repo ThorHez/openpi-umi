@@ -201,3 +201,5 @@ third_party/
 /checkpoints/
 /inference_results/
 /.venv/
+
+/checkpoints

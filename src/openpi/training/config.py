@@ -2881,10 +2881,14 @@ class UOTConfig:
     """Sim-and-Real Co-Training 的 Ours 配置；此处把 source/target 泛化为跨场景数据。"""
 
     enabled: bool = False
-    pair_info_path: str = ""
-    target_dataset_index: int = -1
-    # Offline DTW pairing inputs. ``None`` uses every dataset except the target.
-    pair_source_dataset_indices: tuple[int, ...] | None = None
+    # 旧逻辑（单 target）：一个 pair_info 文件固定一个 target，其余指定数据集只作为 source。
+    # pair_info_path: str = ""
+    # target_dataset_index: int = -1
+    # pair_source_dataset_indices: tuple[int, ...] | None = None
+    # 新逻辑（无向分片）：参与数据集两两只计算一次 DTW，每个数据集的帧都可作为训练锚点。
+    pair_info_dir: str = ""
+    # ``None`` 表示 MultiDataConfigFactory.datasets 中的所有数据集都参与无向配对。
+    pair_dataset_indices: tuple[int, ...] | None = None
     dtw_xyz_keys: tuple[str, ...] = ("robot0_eef_pos_wrt_start",)
     dtw_rotation_keys: tuple[str, ...] = ("robot0_eef_rot_axis_angle_wrt_start",)
     dtw_gripper_keys: tuple[str, ...] = ("robot0_gripper_width",)
@@ -2902,6 +2906,27 @@ class UOTConfig:
     dtw_distance_cutoff: float = 5.0
     dtw_distance_sharpness: float = 10.0
     temporal_window: int = 10
+
+
+@dataclasses.dataclass(frozen=True)
+class PSAConfig:
+    """Standalone last-layer image-prefix KV policy-sensitive alignment settings."""
+
+    enabled: bool = False
+    pair_info_dir: str = ""
+    pair_dataset_indices: tuple[int, ...] | None = None
+    dtw_xyz_keys: tuple[str, ...] = ("robot0_eef_pos_wrt_start",)
+    dtw_rotation_keys: tuple[str, ...] = ("robot0_eef_rot_axis_angle_wrt_start",)
+    dtw_gripper_keys: tuple[str, ...] = ("robot0_gripper_width",)
+    dtw_top_k: int = 0
+    dtw_candidate_pool: int = 0
+    dtw_distance_cutoff: float = 5.0
+    dtw_distance_sharpness: float = 10.0
+    temporal_window: int = 0
+    pair_batch_size: int = 8
+    alignment_weight: float = 0.01
+    kv_layer: int = -1
+    token_scope: Literal["image"] = "image"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2939,6 +2964,8 @@ class TrainConfig:
 
     # === [论文 Ours/UOT] 为空时保持所有原训练入口行为不变，仅 train_uot.py 会读取该配置。 ===
     uot: UOTConfig | None = None
+    # PSA is opt-in and is consumed only by scripts/train_psa.py.
+    psa: PSAConfig | None = None
 
     # Base directory for config assets (e.g., norm stats).
     assets_base_dir: str = "./assets"
@@ -4501,8 +4528,13 @@ _CONFIGS = [
         # BC 分支复用标准 MultiDataConfigFactory.weights 的逐样本隐式加权。
         uot=UOTConfig(
             enabled=True,
-            pair_info_path="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/elec_meta_pair_info.json.gz",
-            target_dataset_index=2,
+            # 旧逻辑：只把索引 2 作为 target，其余数据集只作为 source。
+            # pair_info_path="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/elec_meta_pair_info.json.gz",
+            # target_dataset_index=2,
+            # pair_source_dataset_indices=None,
+            # 新逻辑：三个数据集两两生成无向 SQLite DTW 分片。
+            pair_info_dir="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/elec_meta_all_pairs",
+            pair_dataset_indices=None,
             ot_batch_size=128,
             alignment_weight=0.1,
             entropy_reg=5e-4,
@@ -5012,10 +5044,13 @@ _CONFIGS = [
         ),
         uot=UOTConfig(
             enabled=True,
-            pair_info_path="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_v0_pair_info.json.gz",
-            target_dataset_index=12,
-            # Exclude the target itself (12) and the error dataset (8) from offline DTW sources.
-            pair_source_dataset_indices=(0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11),
+            # 旧逻辑：索引 12 是唯一 target，并从 source 中排除 error 数据集 8。
+            # pair_info_path="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_v0_pair_info.json.gz",
+            # target_dataset_index=12,
+            # pair_source_dataset_indices=(0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11),
+            # 新逻辑：除 error 数据集 8 外，所有参与数据集都可作为锚点和配对伙伴。
+            pair_info_dir="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_v0_all_pairs",
+            pair_dataset_indices=(0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12),
             dtw_xyz_keys=("robot0_eef_pos_wrt_start", "robot1_eef_pos_wrt_start"),
             dtw_rotation_keys=(
                 "robot0_eef_rot_axis_angle_wrt_start",
@@ -5050,13 +5085,350 @@ _CONFIGS = [
         ),
         optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=0.999,
-        num_train_steps=30_000,
+        num_train_steps=60_000,
         batch_size=72,
         num_workers=16,
         fsdp_devices=8,
         log_interval=10,
         keep_period=30_000,
     ),  
+    # 桌布泛化：0516-0517 使用 h32 版本，与 0601-0604 统一为 32 步动作。
+    TrainConfig(
+        name="openpi_tablecloth_generalization_v0",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=32,
+            action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+            max_token_len=360,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=96,
+            weights=[1.0] * 10,
+            datasets=[
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/wbcd_4_views_260516_h32",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/wbcd_4_views_260516_h32",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/wbcd_4_views_260517_h32",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/wbcd_4_views_260517_h32",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/wbcd_4_views_260517_night_h32",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/wbcd_4_views_260517_night_h32",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0601_wbcd_hitl_with_wrist_1813",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0601_wbcd_hitl_with_wrist_1813",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0602_wbcd_hitl_with_wrist_1813",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0602_wbcd_hitl_with_wrist_1813",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0602_wbcd_hitl_with_wrist_1813_afternoon",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0602_wbcd_hitl_with_wrist_1813_afternoon",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0602_wbcd_hitl_with_wrist_1813_night",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0602_wbcd_hitl_with_wrist_1813_night",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0603_wbcd_hitl_with_wrist_1813_error",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0603_wbcd_hitl_with_wrist_1813_error",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0604_wbcd_hitl_with_wrist_1813",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0604_wbcd_hitl_with_wrist_1813",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0604_wbcd_hitl_with_wrist_1813_night",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0604_wbcd_hitl_with_wrist_1813_night",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+            ],
+        ),
+        # UOT 占位配置；暂不生成或计算配对。
+        uot=UOTConfig(
+            enabled=True,
+            # 旧逻辑占位：复用了不属于本配置的单 target 索引和 pair_info，本身无法正确生效。
+            # pair_info_path="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_v0_pair_info.json.gz",
+            # target_dataset_index=12,
+            # pair_source_dataset_indices=(0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11),
+            # 新逻辑：本配置的 10 个数据集全部参与无向配对。
+            pair_info_dir="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_tablecloth_generalization_v0_all_pairs",
+            pair_dataset_indices=None,
+            dtw_xyz_keys=("robot0_eef_pos_wrt_start", "robot1_eef_pos_wrt_start"),
+            dtw_rotation_keys=(
+                "robot0_eef_rot_axis_angle_wrt_start",
+                "robot1_eef_rot_axis_angle_wrt_start",
+            ),
+            dtw_gripper_keys=("robot0_gripper_width", "robot1_gripper_width"),
+            dtw_top_k=0,
+            dtw_candidate_pool=0,
+            ot_batch_size=16,
+            alignment_weight=0.1,
+            embedding_cost_scale=0.01,
+            label_cost_scale=0.05,
+            entropy_reg=0.1,
+            marginal_relaxation=0.05,
+            diagonal_reference=True,
+            dtw_distance_cutoff=0.009,
+            dtw_distance_sharpness=1000.0,
+            temporal_window=0,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data2/hzl_workspace_for_pi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=2_000,
+            peak_lr=8e-5,
+            decay_steps=50_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        num_train_steps=60_000,
+        batch_size=72,
+        num_workers=16,
+        fsdp_devices=8,
+        log_interval=10,
+        keep_period=20_000,
+    ),
+    TrainConfig(
+        name="openpi_tablecloth_generalization_v0_psa_last_kv",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=32,
+            action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+            max_token_len=360,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=96,
+            weights=[1.0] * 10,
+            datasets=[
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/wbcd_4_views_260516_h32",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/wbcd_4_views_260516_h32",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/wbcd_4_views_260517_h32",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/wbcd_4_views_260517_h32",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/wbcd_4_views_260517_night_h32",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/wbcd_4_views_260517_night_h32",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0601_wbcd_hitl_with_wrist_1813",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0601_wbcd_hitl_with_wrist_1813",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0602_wbcd_hitl_with_wrist_1813",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0602_wbcd_hitl_with_wrist_1813",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0602_wbcd_hitl_with_wrist_1813_afternoon",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0602_wbcd_hitl_with_wrist_1813_afternoon",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0602_wbcd_hitl_with_wrist_1813_night",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0602_wbcd_hitl_with_wrist_1813_night",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0603_wbcd_hitl_with_wrist_1813_error",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0603_wbcd_hitl_with_wrist_1813_error",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0604_wbcd_hitl_with_wrist_1813",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0604_wbcd_hitl_with_wrist_1813",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+                WBCD_Bimamual_4_views_ImageHorizon1(
+                    repo_id="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0604_wbcd_hitl_with_wrist_1813_night",
+                    assets=AssetsConfig(
+                        asset_id=".",
+                        assets_dir="/data1/hzl_workspace_for_pi/openpi-umi/data/wbcd/0604_wbcd_hitl_with_wrist_1813_night",
+                    ),
+                    base_config=UmiDataConfig(
+                        action_loss_mask=(1.0,) * 20 + (0.0,) * 12,
+                        robot_type="ARM=2 G=2 H=0",
+                    ),
+                ),
+            ],
+        ),
+        # Standalone PSA pairing and loss settings; this config does not depend on UOTConfig.
+        psa=PSAConfig(
+            enabled=True,
+            pair_info_dir="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_tablecloth_generalization_v0_all_pairs",
+            pair_dataset_indices=None,
+            dtw_xyz_keys=("robot0_eef_pos_wrt_start", "robot1_eef_pos_wrt_start"),
+            dtw_rotation_keys=(
+                "robot0_eef_rot_axis_angle_wrt_start",
+                "robot1_eef_rot_axis_angle_wrt_start",
+            ),
+            dtw_gripper_keys=("robot0_gripper_width", "robot1_gripper_width"),
+            dtw_top_k=0,
+            dtw_candidate_pool=0,
+            dtw_distance_cutoff=0.009,
+            dtw_distance_sharpness=1000.0,
+            temporal_window=0,
+            pair_batch_size=8,
+            alignment_weight=0.01,
+            kv_layer=-1,
+            token_scope="image",
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data2/hzl_workspace_for_pi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=2_000,
+            peak_lr=8e-5,
+            decay_steps=50_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        num_train_steps=60_000,
+        batch_size=72,
+        num_workers=16,
+        fsdp_devices=8,
+        log_interval=10,
+        keep_period=20_000,
+    ),
     TrainConfig(
         name="openpi_robustness_1025",
         model=pi0_config.Pi0Config(
@@ -5217,10 +5589,13 @@ _CONFIGS = [
         ),
         uot=UOTConfig(
             enabled=True,
-            pair_info_path="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_1025_pair_info_v2.json.gz",
-            target_dataset_index=5,
-            # Exclude the target itself (5) and the error dataset (8) from offline DTW sources.
-            pair_source_dataset_indices=(0, 1, 2, 3, 4, 6, 7, 9, 10, 11, 12),
+            # 旧逻辑：索引 5 是唯一 target，并从 source 中排除 error 数据集 8。
+            # pair_info_path="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_1025_pair_info_v2.json.gz",
+            # target_dataset_index=5,
+            # pair_source_dataset_indices=(0, 1, 2, 3, 4, 6, 7, 9, 10, 11, 12),
+            # 新逻辑：除 error 数据集 8 外，其余 12 个数据集两两无向配对。
+            pair_info_dir="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_1025_all_pairs",
+            pair_dataset_indices=(0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12),
             dtw_xyz_keys=("robot0_eef_pos_wrt_start", "robot1_eef_pos_wrt_start"),
             dtw_rotation_keys=(
                 "robot0_eef_rot_axis_angle_wrt_start",
@@ -5422,10 +5797,13 @@ _CONFIGS = [
         ),
         uot=UOTConfig(
             enabled=True,
-            pair_info_path="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_v0_pair_info.json.gz",
-            target_dataset_index=12,
-            # Exclude the target itself (12) and the error dataset (8) from offline DTW sources.
-            pair_source_dataset_indices=(0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11),
+            # 旧逻辑：索引 12 是唯一 target，并从 source 中排除 error 数据集 8。
+            # pair_info_path="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_v0_pair_info.json.gz",
+            # target_dataset_index=12,
+            # pair_source_dataset_indices=(0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11),
+            # 新逻辑：除 error 数据集 8 外，其余数据集两两无向配对。
+            pair_info_dir="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_1027_all_pairs",
+            pair_dataset_indices=(0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12),
             dtw_xyz_keys=("robot0_eef_pos_wrt_start", "robot1_eef_pos_wrt_start"),
             dtw_rotation_keys=(
                 "robot0_eef_rot_axis_angle_wrt_start",

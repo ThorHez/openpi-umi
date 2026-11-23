@@ -1,28 +1,40 @@
 """论文 Ours/UOT 的跨场景联合数据加载器。
 
-逻辑：BC 分支复用标准多数据集 loader 的逐样本隐式加权；UOT 分支读取离线 DTW 配对，在每个目标帧上
-按轨迹距离加权选择辅助轨迹，再在 DTW 对齐点附近采样辅助帧。
+BC 分支保持标准多数据集 loader。UOT 分支将所有参与数据集的帧作为锚点，从无向 DTW
+数据集对分片中选择轨迹候选，并读取 DTW 对齐的另一个数据集帧。
 """
+
+# ruff: noqa: RUF002, RUF003
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import gzip
 import json
 from pathlib import Path
+import sqlite3
+import zlib
 
 import jax
+import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
 import numpy as np
 import torch
-import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
 
 import openpi.models.model as _model
 import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
-from openpi.training.multi_data_loader import MultiDataLoaderImpl, create_multi_data_loader
+from openpi.training.multi_data_loader import MultiDataLoaderImpl
+from openpi.training.multi_data_loader import create_multi_data_loader
 
 
 def _canonical(path: str) -> str:
     return str(Path(path).expanduser().resolve())
+
+
+def _read_json(path: Path):
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", encoding="utf-8") as file:
+        return json.load(file)
 
 
 def _current_frame(column: np.ndarray, *, expected_dim: int, key: str) -> np.ndarray:
@@ -92,105 +104,184 @@ def _build_state_labels(raw_dataset, state_keys: dict[str, list[str]]) -> dict[s
 
 
 class DTWPairedDataset(torch.utils.data.Dataset):
-    """把 DTW 元数据与已完成 OpenPI transforms 的各场景数据集拼成成对样本。"""
+    """从无向 DTW 分片读取成对帧，保持旧训练接口的 source/target 返回形式。"""
 
     def __init__(
         self,
         datasets: list[torch.utils.data.Dataset],
         data_configs: list[_config.DataConfig],
-        pair_info_path: str,
+        pair_info_dir: str,
         *,
-        target_dataset_index: int,
         distance_cutoff: float,
         distance_sharpness: float,
         temporal_window: int,
     ):
-        pair_path = Path(pair_info_path)
-        pair_file = (
-            gzip.open(pair_path, "rt", encoding="utf-8")
-            if pair_path.suffix == ".gz"
-            else pair_path.open("r", encoding="utf-8")
-        )
-        with pair_file as file:
-            self._pair_info = json.load(file)
-        if self._pair_info.get("schema_version") != 2:
-            raise ValueError("Unsupported DTW pair file schema; regenerate it with precompute_dtw_pairs.py")
-
+        self._pair_info_dir = Path(pair_info_dir)
+        self._manifest = _read_json(self._pair_info_dir / "manifest.json")
+        if self._manifest.get("schema_version") != 3:
+            raise ValueError("Unsupported DTW manifest schema; regenerate it with precompute_dtw_pairs.py")
+        if self._manifest.get("pairing") != "undirected_dataset_pairs":
+            raise ValueError("DTW manifest does not describe undirected dataset-pair shards")
         self._datasets = datasets
-        self._target_dataset_index = target_dataset_index
         self._distance_cutoff = distance_cutoff
         self._distance_sharpness = distance_sharpness
         self._temporal_window = temporal_window
+        self._shard_specs = self._manifest["shards"]
+        self._connections: OrderedDict[int, sqlite3.Connection] = OrderedDict()
+        self._max_open_shards = 8
+
+        # 新逻辑：manifest 中的 dataset_index 仍是 MultiDataConfigFactory.datasets 索引。
+        # 旧逻辑（单 target）的 pair_source_dataset_indices/target_dataset_index 不再使用。
+        config_by_repo = {_canonical(dc.repo_id): index for index, dc in enumerate(data_configs)}
+        self._dataset_metadata: dict[int, dict] = {}
+        for dataset_metadata in self._manifest["datasets"]:
+            repo = _canonical(dataset_metadata["repo_id"])
+            if repo not in config_by_repo:
+                raise ValueError(f"DTW dataset is absent from config: {dataset_metadata['repo_id']}")
+            config_index = config_by_repo[repo]
+            if config_index != dataset_metadata["dataset_index"]:
+                raise ValueError(
+                    "DTW dataset index mismatch: "
+                    f"manifest={dataset_metadata['dataset_index']}, config={config_index}, repo={repo}"
+                )
+            self._dataset_metadata[config_index] = dataset_metadata
 
         # 标签与离线 DTW 使用完全相同的当前帧 SE(3)+绝对夹爪定义，并放进共享内存。
-        state_keys = self._pair_info["state_keys"]
-        self._labels = []
-        for data_config in data_configs:
+        state_keys = self._manifest["state_keys"]
+        self._labels = {}
+        for dataset_index in self._dataset_metadata:
+            data_config = data_configs[dataset_index]
             raw_dataset = lerobot_dataset.LeRobotDataset(data_config.repo_id)
             labels = _build_state_labels(raw_dataset, state_keys)
-            self._labels.append(
-                {name: torch.from_numpy(values).share_memory_() for name, values in labels.items()}
-            )
+            self._labels[dataset_index] = {
+                name: torch.from_numpy(values).share_memory_() for name, values in labels.items()
+            }
 
-        config_by_repo = {_canonical(dc.repo_id): index for index, dc in enumerate(data_configs)}
-        self._source_dataset_indices = []
-        for source in self._pair_info["sources"]:
-            repo = _canonical(source["repo_id"])
-            if repo not in config_by_repo:
-                raise ValueError(f"DTW source dataset is absent from config: {source['repo_id']}")
-            self._source_dataset_indices.append(config_by_repo[repo])
-        expected_target = _canonical(self._pair_info["target"]["repo_id"])
-        actual_target = _canonical(data_configs[target_dataset_index].repo_id)
-        if expected_target != actual_target:
-            raise ValueError(f"DTW target mismatch: file={expected_target}, config={actual_target}")
+        # 只把轻量的 episode-pair 索引放入内存；双向时间映射在 __getitem__ 中从 SQLite 分片随机读取。
+        self._candidates_by_episode: dict[tuple[int, int], list[tuple[int, int, bool, float]]] = {}
+        for shard_index, shard_spec in enumerate(self._shard_specs):
+            shard_path = self._pair_info_dir / shard_spec["path"]
+            if not shard_path.exists():
+                raise FileNotFoundError(f"Missing DTW shard: {shard_path}")
+            with sqlite3.connect(f"file:{shard_path}?mode=ro", uri=True) as connection:
+                metadata = connection.execute(
+                    "SELECT schema_version, left_dataset_index, right_dataset_index FROM metadata"
+                ).fetchone()
+                expected = (
+                    3,
+                    shard_spec["left_dataset_index"],
+                    shard_spec["right_dataset_index"],
+                )
+                if metadata != expected:
+                    raise ValueError(f"DTW shard metadata mismatch for {shard_path}: {metadata} != {expected}")
+                rows = connection.execute(
+                    "SELECT pair_index, left_episode_list_index, right_episode_list_index, normalized_distance "
+                    "FROM pairs"
+                )
+                for pair_index, left_episode, right_episode, distance in rows:
+                    left_key = (shard_spec["left_dataset_index"], left_episode)
+                    right_key = (shard_spec["right_dataset_index"], right_episode)
+                    self._candidates_by_episode.setdefault(left_key, []).append(
+                        (shard_index, pair_index, True, distance)
+                    )
+                    self._candidates_by_episode.setdefault(right_key, []).append(
+                        (shard_index, pair_index, False, distance)
+                    )
 
-        self._target_episodes = self._pair_info["target"]["episodes"]
-        self._pairs_by_target_episode = {
-            item["target_episode_list_index"]: item["candidates"] for item in self._pair_info["pairs"]
-        }
-        self._flat_target_frames = [
-            (episode_index, local_t)
-            for episode_index, episode in enumerate(self._target_episodes)
-            for local_t in range(len(episode["indices"]))
-        ]
-        if not self._flat_target_frames:
-            raise ValueError("DTW pair file contains no target frames")
+        # 没有新增两级均匀采样：直接展平所有参与数据集的帧，数据量自然决定锚点占比。
+        self._flat_anchor_frames = []
+        for dataset_index, dataset_metadata in self._dataset_metadata.items():
+            for episode_index, episode in enumerate(dataset_metadata["episodes"]):
+                if (dataset_index, episode_index) not in self._candidates_by_episode:
+                    continue
+                self._flat_anchor_frames.extend(
+                    (dataset_index, episode_index, local_t) for local_t in range(len(episode["indices"]))
+                )
+        if not self._flat_anchor_frames:
+            raise ValueError("Undirected DTW shards contain no sampleable anchor frames")
 
     def __len__(self) -> int:
-        return len(self._flat_target_frames)
+        return len(self._flat_anchor_frames)
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_connections"] = OrderedDict()
+        return state
+
+    def _connection(self, shard_index: int) -> sqlite3.Connection:
+        connection = self._connections.pop(shard_index, None)
+        if connection is None:
+            shard_path = self._pair_info_dir / self._shard_specs[shard_index]["path"]
+            connection = sqlite3.connect(
+                f"file:{shard_path}?mode=ro",
+                uri=True,
+                check_same_thread=False,
+            )
+        self._connections[shard_index] = connection
+        while len(self._connections) > self._max_open_shards:
+            _, old_connection = self._connections.popitem(last=False)
+            old_connection.close()
+        return connection
+
+    def _load_pair(self, shard_index: int, pair_index: int):
+        row = (
+            self._connection(shard_index)
+            .execute(
+                "SELECT left_episode_list_index, right_episode_list_index, left_to_right, right_to_left "
+                "FROM pairs WHERE pair_index = ?",
+                (pair_index,),
+            )
+            .fetchone()
+        )
+        if row is None:
+            raise IndexError(f"Missing pair {pair_index} in shard {shard_index}")
+        left_episode, right_episode, left_blob, right_blob = row
+        return (
+            left_episode,
+            right_episode,
+            json.loads(zlib.decompress(left_blob)),
+            json.loads(zlib.decompress(right_blob)),
+        )
 
     def __getitem__(self, index: int):
-        target_episode_index, target_t = self._flat_target_frames[index]
-        target_episode = self._target_episodes[target_episode_index]
-        candidates = self._pairs_by_target_episode[target_episode_index]
-        distances = torch.tensor([candidate["normalized_distance"] for candidate in candidates], dtype=torch.float64)
+        anchor_dataset_index, anchor_episode_index, anchor_t = self._flat_anchor_frames[index]
+        anchor_episode = self._dataset_metadata[anchor_dataset_index]["episodes"][anchor_episode_index]
+        candidates = self._candidates_by_episode[(anchor_dataset_index, anchor_episode_index)]
+        distances = torch.tensor([candidate[3] for candidate in candidates], dtype=torch.float64)
         weights = torch.sigmoid(self._distance_sharpness * (self._distance_cutoff - distances))
         if float(weights.sum()) <= 0:
             weights = torch.ones_like(weights)
         candidate = candidates[int(torch.multinomial(weights, 1).item())]
-
-        source_repo_index = candidate["source_repo_index"]
-        source_episode_index = candidate["source_episode_list_index"]
-        source_episode = self._pair_info["sources"][source_repo_index]["episodes"][source_episode_index]
-        aligned_source_times = candidate["target_to_source"][target_t]
-        aligned_source_t = int(aligned_source_times[int(torch.randint(len(aligned_source_times), (1,)).item())])
+        shard_index, pair_index, anchor_is_left, _ = candidate
+        shard_spec = self._shard_specs[shard_index]
+        left_episode_index, right_episode_index, left_to_right, right_to_left = self._load_pair(shard_index, pair_index)
+        if anchor_is_left:
+            partner_dataset_index = shard_spec["right_dataset_index"]
+            partner_episode_index = right_episode_index
+            aligned_partner_times = left_to_right[anchor_t]
+        else:
+            partner_dataset_index = shard_spec["left_dataset_index"]
+            partner_episode_index = left_episode_index
+            aligned_partner_times = right_to_left[anchor_t]
+        partner_episode = self._dataset_metadata[partner_dataset_index]["episodes"][partner_episode_index]
+        partner_t = int(aligned_partner_times[int(torch.randint(len(aligned_partner_times), (1,)).item())])
         if self._temporal_window > 0:
             offset = int(torch.randint(-self._temporal_window, self._temporal_window + 1, (1,)).item())
-            aligned_source_t = min(max(aligned_source_t + offset, 0), len(source_episode["indices"]) - 1)
+            partner_t = min(max(partner_t + offset, 0), len(partner_episode["indices"]) - 1)
 
-        source_dataset_index = self._source_dataset_indices[source_repo_index]
-        source_sample = self._datasets[source_dataset_index][source_episode["indices"][aligned_source_t]]
-        target_sample = self._datasets[self._target_dataset_index][target_episode["indices"][target_t]]
+        # 为兼容现有 train_uot.py，对齐伙伴命名为 source，当前展平帧命名为 target。
+        source_sample = self._datasets[partner_dataset_index][partner_episode["indices"][partner_t]]
+        target_sample = self._datasets[anchor_dataset_index][anchor_episode["indices"][anchor_t]]
         return {
             "source": source_sample,
             "target": target_sample,
             "source_label": {
-                name: values[source_episode["indices"][aligned_source_t]]
-                for name, values in self._labels[source_dataset_index].items()
+                name: values[partner_episode["indices"][partner_t]]
+                for name, values in self._labels[partner_dataset_index].items()
             },
             "target_label": {
-                name: values[target_episode["indices"][target_t]]
-                for name, values in self._labels[self._target_dataset_index].items()
+                name: values[anchor_episode["indices"][anchor_t]]
+                for name, values in self._labels[anchor_dataset_index].items()
             },
         }
 
@@ -243,8 +334,7 @@ def create_uot_loaders(
     paired_dataset = DTWPairedDataset(
         datasets,
         data_configs,
-        config.uot.pair_info_path,
-        target_dataset_index=config.uot.target_dataset_index,
+        config.uot.pair_info_dir,
         distance_cutoff=config.uot.dtw_distance_cutoff,
         distance_sharpness=config.uot.dtw_distance_sharpness,
         temporal_window=config.uot.temporal_window,

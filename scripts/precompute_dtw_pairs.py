@@ -6,17 +6,22 @@
 等权的、按块维度归一的平方 L2 距离。
 """
 
+# ruff: noqa: RUF001, RUF002, RUF003
+
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 import gzip
 import json
 from pathlib import Path
+import sqlite3
 from typing import Any
+import zlib
 
 import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
-import numpy as np
 from numba import njit
+import numpy as np
 
 
 def _as_numpy_column(dataset, key: str) -> np.ndarray:
@@ -65,9 +70,7 @@ def _episode_relative_state(
         episode_rotation = _rot6d_to_matrix(rotation[indices])
         initial_rotation_inverse = episode_rotation[0].T
         relative_rotation = np.einsum("ij,tjk->tik", initial_rotation_inverse, episode_rotation)
-        relative_translation = np.einsum(
-            "ij,tj->ti", initial_rotation_inverse, episode_position - episode_position[0]
-        )
+        relative_translation = np.einsum("ij,tj->ti", initial_rotation_inverse, episode_position - episode_position[0])
         translation_parts.append(relative_translation)
         rotation_parts.append(relative_rotation.reshape(len(indices), 9))
         gripper_parts.append(gripper[indices])
@@ -87,24 +90,18 @@ def _extract_episodes(
     dataset = lerobot_dataset.LeRobotDataset(repo_id)
     episode_indices = _as_numpy_column(dataset, "episode_index").reshape(-1)
     frame_indices = _as_numpy_column(dataset, "frame_index").reshape(-1)
-    position_columns = [
-        _current_frame(_as_numpy_column(dataset, key), expected_dim=3, key=key) for key in xyz_keys
-    ]
+    position_columns = [_current_frame(_as_numpy_column(dataset, key), expected_dim=3, key=key) for key in xyz_keys]
     rotation_columns = [
         _current_frame(_as_numpy_column(dataset, key), expected_dim=6, key=key) for key in rotation_keys
     ]
-    gripper_columns = [
-        _current_frame(_as_numpy_column(dataset, key), expected_dim=1, key=key) for key in gripper_keys
-    ]
+    gripper_columns = [_current_frame(_as_numpy_column(dataset, key), expected_dim=1, key=key) for key in gripper_keys]
 
     episodes = []
     for episode_id in np.unique(episode_indices):
         global_indices = np.flatnonzero(episode_indices == episode_id)
         order = np.argsort(frame_indices[global_indices])
         global_indices = global_indices[order]
-        state = _episode_relative_state(
-            position_columns, rotation_columns, gripper_columns, global_indices
-        )
+        state = _episode_relative_state(position_columns, rotation_columns, gripper_columns, global_indices)
         episodes.append(
             {
                 "episode_index": int(episode_id),
@@ -131,15 +128,9 @@ def _dtw_core(
     predecessor = np.zeros((ns + 1, nt + 1), dtype=np.int8)
     for source_t in range(1, ns + 1):
         for target_t in range(1, nt + 1):
-            translation_distance = np.mean(
-                (source_translation[source_t - 1] - target_translation[target_t - 1]) ** 2
-            )
-            rotation_distance = np.mean(
-                (source_rotation[source_t - 1] - target_rotation[target_t - 1]) ** 2
-            )
-            gripper_distance = np.mean(
-                (source_gripper[source_t - 1] - target_gripper[target_t - 1]) ** 2
-            )
+            translation_distance = np.mean((source_translation[source_t - 1] - target_translation[target_t - 1]) ** 2)
+            rotation_distance = np.mean((source_rotation[source_t - 1] - target_rotation[target_t - 1]) ** 2)
+            gripper_distance = np.mean((source_gripper[source_t - 1] - target_gripper[target_t - 1]) ** 2)
             squared_distance = (translation_distance + rotation_distance + gripper_distance) / 3.0
             diagonal = accumulated[source_t - 1, target_t - 1]
             vertical = accumulated[source_t - 1, target_t]
@@ -172,26 +163,52 @@ def _dtw_core(
     return accumulated[ns, nt], path_source[:count][::-1], path_target[:count][::-1]
 
 
-def _dtw(source: dict[str, np.ndarray], target: dict[str, np.ndarray]) -> tuple[float, list[list[int]]]:
-    """返回累计距离和 target 时刻到一个或多个 source 时刻的最优路径映射。"""
-    distance, path_source, path_target = _dtw_core(
-        source["translation"],
-        source["rotation"],
-        source["gripper"],
-        target["translation"],
-        target["rotation"],
-        target["gripper"],
-    )
-    ns, nt = len(source["translation"]), len(target["translation"])
-    mapping: list[list[int]] = [[] for _ in range(nt)]
-    for source_t, target_t in zip(path_source.tolist(), path_target.tolist(), strict=True):
-        mapping[target_t].append(source_t)
-    for target_t, aligned in enumerate(mapping):
+def _path_mapping(
+    anchor_path: np.ndarray,
+    partner_path: np.ndarray,
+    *,
+    anchor_length: int,
+    partner_length: int,
+) -> list[list[int]]:
+    """Convert one side of a DTW path into an anchor-time -> partner-times mapping."""
+    mapping: list[list[int]] = [[] for _ in range(anchor_length)]
+    for anchor_t, partner_t in zip(anchor_path.tolist(), partner_path.tolist(), strict=True):
+        mapping[anchor_t].append(partner_t)
+    for anchor_t, aligned in enumerate(mapping):
         if not aligned:
-            fallback = min(round(target_t * max(ns - 1, 0) / max(nt - 1, 1)), ns - 1)
+            fallback = min(round(anchor_t * max(partner_length - 1, 0) / max(anchor_length - 1, 1)), partner_length - 1)
             aligned.append(int(fallback))
-        aligned.sort()
-    return float(distance), mapping
+        aligned[:] = sorted(set(aligned))
+    return mapping
+
+
+def _dtw(left: dict[str, np.ndarray], right: dict[str, np.ndarray]) -> tuple[float, list[list[int]], list[list[int]]]:
+    """Return one undirected DTW result with mappings available in both directions."""
+    distance, path_left, path_right = _dtw_core(
+        left["translation"],
+        left["rotation"],
+        left["gripper"],
+        right["translation"],
+        right["rotation"],
+        right["gripper"],
+    )
+    left_length = len(left["translation"])
+    right_length = len(right["translation"])
+    return (
+        float(distance),
+        _path_mapping(
+            path_left,
+            path_right,
+            anchor_length=left_length,
+            partner_length=right_length,
+        ),
+        _path_mapping(
+            path_right,
+            path_left,
+            anchor_length=right_length,
+            partner_length=left_length,
+        ),
+    )
 
 
 def _trajectory_descriptor(state: dict[str, np.ndarray], points: int = 16) -> np.ndarray:
@@ -210,170 +227,273 @@ def _trajectory_descriptor(state: dict[str, np.ndarray], points: int = 16) -> np
 
 
 def _pairing_parameters_from_config(config_name: str) -> dict[str, Any]:
-    """Resolve offline DTW parameters from a registered training config."""
+    """Resolve undirected shard parameters from a registered training config."""
     from openpi.training import config as training_config
 
     train_config = training_config.get_config(config_name)
-    if train_config.uot is None:
-        raise ValueError(f"Config {config_name!r} has no UOTConfig")
+    pairing_config = (
+        train_config.psa
+        if train_config.psa is not None and train_config.psa.enabled
+        else train_config.uot
+    )
+    if pairing_config is None:
+        raise ValueError(f"Config {config_name!r} has neither an enabled PSAConfig nor a UOTConfig")
     datasets = getattr(train_config.data, "datasets", None)
     if not datasets:
         raise ValueError(f"Config {config_name!r} does not define a multi-dataset data config")
 
-    target_index = train_config.uot.target_dataset_index
-    if not 0 <= target_index < len(datasets):
-        raise ValueError(
-            f"Config {config_name!r} target_dataset_index={target_index} is outside "
-            f"the dataset range [0, {len(datasets)})"
-        )
-    source_indices = train_config.uot.pair_source_dataset_indices
-    if source_indices is None:
-        source_indices = tuple(index for index in range(len(datasets)) if index != target_index)
-    if target_index in source_indices:
-        raise ValueError(f"Config {config_name!r} includes its target dataset in DTW sources")
-    invalid_indices = [index for index in source_indices if not 0 <= index < len(datasets)]
+    dataset_indices = pairing_config.pair_dataset_indices
+    if dataset_indices is None:
+        dataset_indices = tuple(range(len(datasets)))
+    invalid_indices = [index for index in dataset_indices if not 0 <= index < len(datasets)]
     if invalid_indices:
-        raise ValueError(f"Config {config_name!r} has invalid DTW source indices: {invalid_indices}")
-    if len(set(source_indices)) != len(source_indices):
-        raise ValueError(f"Config {config_name!r} has duplicate DTW source indices")
+        raise ValueError(f"Config {config_name!r} has invalid pair dataset indices: {invalid_indices}")
+    if len(set(dataset_indices)) != len(dataset_indices):
+        raise ValueError(f"Config {config_name!r} has duplicate pair dataset indices")
+    if len(dataset_indices) < 2:
+        raise ValueError(f"Config {config_name!r} needs at least two datasets for undirected DTW pairing")
 
     return {
-        "sources": [datasets[index].repo_id for index in source_indices],
-        "target": datasets[target_index].repo_id,
-        "output": train_config.uot.pair_info_path,
-        "xyz_keys": list(train_config.uot.dtw_xyz_keys),
-        "rotation_keys": list(train_config.uot.dtw_rotation_keys),
-        "gripper_keys": list(train_config.uot.dtw_gripper_keys),
-        "top_k": train_config.uot.dtw_top_k,
-        "candidate_pool": train_config.uot.dtw_candidate_pool,
+        "datasets": [(index, datasets[index].repo_id) for index in dataset_indices],
+        "output_dir": pairing_config.pair_info_dir,
+        "xyz_keys": list(pairing_config.dtw_xyz_keys),
+        "rotation_keys": list(pairing_config.dtw_rotation_keys),
+        "gripper_keys": list(pairing_config.dtw_gripper_keys),
+        "top_k": pairing_config.dtw_top_k,
+        "candidate_pool": pairing_config.dtw_candidate_pool,
     }
 
 
+def _write_json(path: Path, payload: Any) -> None:
+    """Atomically write JSON, using gzip when the destination ends in .gz."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp")
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(temporary, "wt", encoding="utf-8") as file:
+        json.dump(payload, file, ensure_ascii=False)
+    temporary.replace(path)
+
+
+def _episode_state(episode: dict[str, Any]) -> dict[str, np.ndarray]:
+    return {name: np.asarray(values, dtype=np.float32) for name, values in episode["dtw_state"].items()}
+
+
+def _episode_metadata(episode: dict[str, Any]) -> dict[str, Any]:
+    return {"episode_index": episode["episode_index"], "indices": episode["indices"]}
+
+
+def _iter_dataset_pair(
+    left: dict[str, Any],
+    right: dict[str, Any],
+    *,
+    top_k: int,
+    candidate_pool: int,
+) -> Iterator[dict[str, Any]]:
+    """Yield each retained episode pair once, with mappings in both directions."""
+    left_states = [_episode_state(episode) for episode in left["episodes"]]
+    left_descriptors = [_trajectory_descriptor(state) for state in left_states]
+    for right_episode_index, right_episode in enumerate(right["episodes"]):
+        right_state = _episode_state(right_episode)
+        right_descriptor = _trajectory_descriptor(right_state)
+        left_episode_indices = list(range(len(left_states)))
+        if candidate_pool > 0 and len(left_episode_indices) > candidate_pool:
+            descriptor_distances = [
+                np.linalg.norm(left_descriptor - right_descriptor) for left_descriptor in left_descriptors
+            ]
+            left_episode_indices = np.argsort(descriptor_distances)[:candidate_pool].tolist()
+
+        candidates = []
+        for left_episode_index in left_episode_indices:
+            left_state = left_states[left_episode_index]
+            distance, left_to_right, right_to_left = _dtw(left_state, right_state)
+            candidates.append(
+                {
+                    "left_episode_list_index": left_episode_index,
+                    "right_episode_list_index": right_episode_index,
+                    "normalized_distance": distance
+                    / max(len(left_state["translation"]), len(right_state["translation"])),
+                    "left_to_right": left_to_right,
+                    "right_to_left": right_to_left,
+                }
+            )
+        candidates.sort(key=lambda item: item["normalized_distance"])
+        yield from (candidates[:top_k] if top_k > 0 else candidates)
+
+
+def _encode_mapping(mapping: list[list[int]]) -> bytes:
+    compact_json = json.dumps(mapping, separators=(",", ":")).encode("utf-8")
+    return zlib.compress(compact_json, level=6)
+
+
+def _write_pair_database(
+    path: Path,
+    pairs: Iterator[dict[str, Any]],
+    *,
+    left_dataset_index: int,
+    right_dataset_index: int,
+) -> int:
+    """Write one dataset-pair shard as a random-access SQLite database."""
+    temporary = path.with_name(f".{path.name}.tmp")
+    if temporary.exists():
+        temporary.unlink()
+    connection = sqlite3.connect(temporary)
+    try:
+        connection.execute("PRAGMA journal_mode=OFF")
+        connection.execute("PRAGMA synchronous=OFF")
+        connection.execute(
+            """
+            CREATE TABLE metadata (
+                schema_version INTEGER NOT NULL,
+                left_dataset_index INTEGER NOT NULL,
+                right_dataset_index INTEGER NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO metadata VALUES (?, ?, ?)",
+            (3, left_dataset_index, right_dataset_index),
+        )
+        connection.execute(
+            """
+            CREATE TABLE pairs (
+                pair_index INTEGER PRIMARY KEY,
+                left_episode_list_index INTEGER NOT NULL,
+                right_episode_list_index INTEGER NOT NULL,
+                normalized_distance REAL NOT NULL,
+                left_to_right BLOB NOT NULL,
+                right_to_left BLOB NOT NULL
+            )
+            """
+        )
+        count = 0
+        for count, pair in enumerate(pairs, start=1):
+            connection.execute(
+                "INSERT INTO pairs VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    count - 1,
+                    pair["left_episode_list_index"],
+                    pair["right_episode_list_index"],
+                    pair["normalized_distance"],
+                    _encode_mapping(pair["left_to_right"]),
+                    _encode_mapping(pair["right_to_left"]),
+                ),
+            )
+            if count % 1000 == 0:
+                connection.commit()
+        connection.execute("CREATE INDEX pairs_left_episode ON pairs(left_episode_list_index)")
+        connection.execute("CREATE INDEX pairs_right_episode ON pairs(right_episode_list_index)")
+        connection.commit()
+    finally:
+        connection.close()
+    temporary.replace(path)
+    return count
+
+
+def _parse_pair_filters(values: list[str] | None) -> set[tuple[int, int]] | None:
+    if not values:
+        return None
+    result = set()
+    for value in values:
+        try:
+            first, second = (int(part) for part in value.split(":", maxsplit=1))
+        except ValueError as error:
+            raise ValueError(f"Invalid --pair {value!r}; expected CONFIG_INDEX:CONFIG_INDEX") from error
+        if first == second:
+            raise ValueError(f"Invalid --pair {value!r}; self-pairs are not generated")
+        result.add(tuple(sorted((first, second))))
+    return result
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Precompute cross-scene DTW pairs for UOT co-training")
-    parser.add_argument("--config-name", help="从已注册训练配置读取配对参数")
-    parser.add_argument("--source", action="append", help="辅助数据集路径；可重复传入")
-    parser.add_argument("--target", help="目标数据集路径")
-    parser.add_argument("--output", help="输出 JSON 路径")
+    parser = argparse.ArgumentParser(description="Precompute undirected cross-dataset DTW shards for UOT co-training")
+    parser.add_argument("--config-name", help="从已注册训练配置读取无向配对参数")
+    parser.add_argument("--dataset", action="append", help="手动指定参与配对的数据集路径；可重复传入")
+    parser.add_argument("--output-dir", help="输出 manifest.json 和无向分片的目录")
+    parser.add_argument("--pair", action="append", help="仅生成指定配置索引对，格式 LEFT:RIGHT；可重复")
+    parser.add_argument("--overwrite", action="store_true", help="覆盖已存在的分片")
+    # 旧逻辑（单 target）使用 --source/--target/--output，不删除历史说明，但新脚本不再接受这三个参数。
+    # parser.add_argument("--source", action="append")
+    # parser.add_argument("--target")
+    # parser.add_argument("--output")
     parser.add_argument("--xyz-key", action="append", dest="xyz_keys", help="相对起始 XYZ 列；每只手一次")
-    parser.add_argument(
-        "--rotation-key", action="append", dest="rotation_keys", help="相对起始 rot6d 列；每只手一次"
-    )
-    parser.add_argument(
-        "--gripper-key", action="append", dest="gripper_keys", help="绝对夹爪状态列；每只手一次"
-    )
-    parser.add_argument("--top-k", type=int, help="每条目标轨迹仅保留最近 K 条辅助轨迹；0 表示全部")
+    parser.add_argument("--rotation-key", action="append", dest="rotation_keys", help="相对起始 rot6d 列；每只手一次")
+    parser.add_argument("--gripper-key", action="append", dest="gripper_keys", help="绝对夹爪状态列；每只手一次")
+    parser.add_argument("--top-k", type=int, help="每条 right 轨迹仅保留最近 K 条 left 轨迹；0 表示全部")
     parser.add_argument(
         "--candidate-pool",
         type=int,
-        help="每个 source 数据集先按轨迹描述子保留 K 条再做精确 DTW；0 表示论文式全量比较",
+        help="每条 right 轨迹先按描述子筛选 K 条 left 轨迹再做精确 DTW；0 表示全量",
     )
     args = parser.parse_args()
     config_parameters = _pairing_parameters_from_config(args.config_name) if args.config_name else {}
-    source_repo_ids = args.source if args.source is not None else config_parameters.get("sources")
-    target_repo_id = args.target if args.target is not None else config_parameters.get("target")
-    output_path_arg = args.output if args.output is not None else config_parameters.get("output")
-    xyz_keys = args.xyz_keys if args.xyz_keys is not None else config_parameters.get(
-        "xyz_keys", ["robot0_eef_pos_wrt_start"]
+    dataset_entries = list(enumerate(args.dataset)) if args.dataset is not None else config_parameters.get("datasets")
+    output_dir_arg = args.output_dir if args.output_dir is not None else config_parameters.get("output_dir")
+    xyz_keys = (
+        args.xyz_keys if args.xyz_keys is not None else config_parameters.get("xyz_keys", ["robot0_eef_pos_wrt_start"])
     )
-    rotation_keys = args.rotation_keys if args.rotation_keys is not None else config_parameters.get(
-        "rotation_keys", ["robot0_eef_rot_axis_angle_wrt_start"]
+    rotation_keys = (
+        args.rotation_keys
+        if args.rotation_keys is not None
+        else config_parameters.get("rotation_keys", ["robot0_eef_rot_axis_angle_wrt_start"])
     )
-    gripper_keys = args.gripper_keys if args.gripper_keys is not None else config_parameters.get(
-        "gripper_keys", ["robot0_gripper_width"]
+    gripper_keys = (
+        args.gripper_keys
+        if args.gripper_keys is not None
+        else config_parameters.get("gripper_keys", ["robot0_gripper_width"])
     )
     top_k = args.top_k if args.top_k is not None else config_parameters.get("top_k", 0)
     candidate_pool = (
-        args.candidate_pool
-        if args.candidate_pool is not None
-        else config_parameters.get("candidate_pool", 0)
+        args.candidate_pool if args.candidate_pool is not None else config_parameters.get("candidate_pool", 0)
     )
-    missing = [
-        name
-        for name, value in (("--source", source_repo_ids), ("--target", target_repo_id), ("--output", output_path_arg))
-        if not value
-    ]
-    if missing:
-        parser.error(f"Missing required pairing inputs: {', '.join(missing)}; pass them manually or use --config-name")
+    if not dataset_entries or len(dataset_entries) < 2:
+        parser.error("At least two --dataset values are required, or use --config-name")
+    if not output_dir_arg:
+        parser.error("--output-dir is required, or configure uot.pair_info_dir")
     if not (len(xyz_keys) == len(rotation_keys) == len(gripper_keys)):
         raise ValueError("Pass exactly one xyz, rotation and gripper key per arm")
 
-    sources = [
-        {
-            "repo_id": repo_id,
-            "episodes": _extract_episodes(repo_id, xyz_keys, rotation_keys, gripper_keys),
-        }
-        for repo_id in source_repo_ids
-    ]
-    target_episodes = _extract_episodes(target_repo_id, xyz_keys, rotation_keys, gripper_keys)
-    pairs = []
-    for target_episode_index, target_episode in enumerate(target_episodes):
-        target_state = {
-            name: np.asarray(values, dtype=np.float32) for name, values in target_episode["dtw_state"].items()
-        }
-        target_descriptor = _trajectory_descriptor(target_state)
-        candidates = []
-        for source_repo_index, source in enumerate(sources):
-            source_episode_indices = list(range(len(source["episodes"])))
-            if candidate_pool > 0 and len(source_episode_indices) > candidate_pool:
-                descriptor_distances = []
-                for source_episode_index in source_episode_indices:
-                    source_state = {
-                        name: np.asarray(values, dtype=np.float32)
-                        for name, values in source["episodes"][source_episode_index]["dtw_state"].items()
-                    }
-                    descriptor_distances.append(
-                        np.linalg.norm(_trajectory_descriptor(source_state) - target_descriptor)
-                    )
-                source_episode_indices = np.argsort(descriptor_distances)[:candidate_pool].tolist()
-            for source_episode_index in source_episode_indices:
-                source_episode = source["episodes"][source_episode_index]
-                source_state = {
-                    name: np.asarray(values, dtype=np.float32)
-                    for name, values in source_episode["dtw_state"].items()
+    dataset_entries = sorted(dataset_entries)
+    dataset_indices = [index for index, _ in dataset_entries]
+    if len(set(dataset_indices)) != len(dataset_indices):
+        raise ValueError("Dataset config indices must be unique")
+    pair_filters = _parse_pair_filters(args.pair)
+    selected_index_set = set(dataset_indices)
+    if pair_filters is not None:
+        invalid_pairs = [pair for pair in pair_filters if not set(pair) <= selected_index_set]
+        if invalid_pairs:
+            raise ValueError(f"--pair values reference datasets outside the selected set: {invalid_pairs}")
+
+    datasets = []
+    for dataset_index, repo_id in dataset_entries:
+        print(f"Loading dataset {dataset_index}: {repo_id}")
+        datasets.append(
+            {
+                "dataset_index": dataset_index,
+                "repo_id": repo_id,
+                "episodes": _extract_episodes(repo_id, xyz_keys, rotation_keys, gripper_keys),
+            }
+        )
+
+    output_dir = Path(output_dir_arg)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    # manifest 始终描述完整的无向配对图; --pair 只限制本次实际计算的分片。
+    # 这样可以安全地分批或并行生成分片, 不会把此前生成的分片从训练入口隐藏掉。
+    shard_specs = []
+    for left_position, left in enumerate(datasets):
+        for right in datasets[left_position + 1 :]:
+            pair_key = (left["dataset_index"], right["dataset_index"])
+            stem = f"pair_{pair_key[0]:03d}_{pair_key[1]:03d}"
+            shard_specs.append(
+                {
+                    "left_dataset_index": pair_key[0],
+                    "right_dataset_index": pair_key[1],
+                    "path": f"{stem}.sqlite3",
                 }
-                distance, mapping = _dtw(source_state, target_state)
-                candidates.append(
-                    {
-                        "source_repo_index": source_repo_index,
-                        "source_episode_list_index": source_episode_index,
-                        "normalized_distance": distance
-                        / max(len(source_state["translation"]), len(target_state["translation"])),
-                        "target_to_source": mapping,
-                    }
-                )
-        candidates.sort(key=lambda item: item["normalized_distance"])
-        if top_k > 0:
-            candidates = candidates[:top_k]
-        pairs.append({"target_episode_list_index": target_episode_index, "candidates": candidates})
+            )
 
-    # 仅保留最终候选引用到的 source 轨迹，并重写索引，避免大数据集的 JSON 携带无关轨迹。
-    used_episode_indices = [set() for _ in sources]
-    for pair in pairs:
-        for candidate in pair["candidates"]:
-            used_episode_indices[candidate["source_repo_index"]].add(candidate["source_episode_list_index"])
-    remaps = []
-    for source_repo_index, source in enumerate(sources):
-        selected = sorted(used_episode_indices[source_repo_index])
-        remap = {old_index: new_index for new_index, old_index in enumerate(selected)}
-        source["episodes"] = [source["episodes"][old_index] for old_index in selected]
-        remaps.append(remap)
-    for pair in pairs:
-        for candidate in pair["candidates"]:
-            source_repo_index = candidate["source_repo_index"]
-            candidate["source_episode_list_index"] = remaps[source_repo_index][
-                candidate["source_episode_list_index"]
-            ]
-
-    # dtw_state 仅用于配对计算，输出时删除以减小文件体积。
-    for source in sources:
-        for episode in source["episodes"]:
-            episode.pop("dtw_state", None)
-    for episode in target_episodes:
-        episode.pop("dtw_state", None)
-
-    output = {
-        "schema_version": 2,
+    manifest = {
+        "schema_version": 3,
+        "pairing": "undirected_dataset_pairs",
         "state_keys": {
             "translation": xyz_keys,
             "rotation": rotation_keys,
@@ -385,20 +505,37 @@ def main() -> None:
             "rotation": 9 * len(rotation_keys),
             "gripper": len(gripper_keys),
         },
-        "sources": sources,
-        "target": {"repo_id": target_repo_id, "episodes": target_episodes},
-        "pairs": pairs,
+        "datasets": [
+            {
+                "dataset_index": dataset["dataset_index"],
+                "repo_id": dataset["repo_id"],
+                "episodes": [_episode_metadata(episode) for episode in dataset["episodes"]],
+            }
+            for dataset in datasets
+        ],
+        "shards": shard_specs,
     }
-    output_path = Path(output_path_arg)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_file = (
-        gzip.open(output_path, "wt", encoding="utf-8")
-        if output_path.suffix == ".gz"
-        else output_path.open("w", encoding="utf-8")
-    )
-    with output_file as file:
-        json.dump(output, file, ensure_ascii=False)
-    print(f"Wrote {len(target_episodes)} target episodes to {output_path}")
+    _write_json(output_dir / "manifest.json", manifest)
+
+    dataset_by_index = {dataset["dataset_index"]: dataset for dataset in datasets}
+    for shard_spec in shard_specs:
+        pair_key = (shard_spec["left_dataset_index"], shard_spec["right_dataset_index"])
+        if pair_filters is not None and pair_key not in pair_filters:
+            continue
+        shard_path = output_dir / shard_spec["path"]
+        if shard_path.exists() and not args.overwrite:
+            print(f"Skipping existing shard {shard_path.name}")
+            continue
+        left = dataset_by_index[shard_spec["left_dataset_index"]]
+        right = dataset_by_index[shard_spec["right_dataset_index"]]
+        print(f"Computing {shard_path.name}: {len(left['episodes'])} x {len(right['episodes'])} episode pairs")
+        pair_count = _write_pair_database(
+            shard_path,
+            _iter_dataset_pair(left, right, top_k=top_k, candidate_pool=candidate_pool),
+            left_dataset_index=left["dataset_index"],
+            right_dataset_index=right["dataset_index"],
+        )
+        print(f"Wrote {pair_count} episode pairs to {shard_path}")
 
 
 if __name__ == "__main__":
