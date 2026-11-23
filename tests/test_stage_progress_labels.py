@@ -12,16 +12,19 @@ from openpi.training.stage_progress_labels import annotate_dataset, discretize_s
 def test_anchored_and_direct_advantages_include_the_short_tail():
     progress = np.array([0.25, 0.0, 1.0, 0.5])
     batches = []
+    reports = []
 
     def predict(reference, current):
         batches.append(len(current))
         return progress[current] - progress[reference] + 0.1 * progress[reference]
 
-    scores = score_episodes([np.array([1, 0, 3, 2])], 4, predict, n_step=2, batch_size=2)
+    scores = score_episodes([np.array([1, 0, 3, 2])], 4, predict, n_step=2, batch_size=2,
+                            progress=lambda *counts: reports.append(counts))
     np.testing.assert_allclose(scores["absolute_value"], progress)
     np.testing.assert_allclose(scores["absolute_advantage"], [0.75, 0.5, 0.0, 1.0])
     np.testing.assert_allclose(scores["relative_advantage"], [0.775, 0.5, 0.0, 1.0])
     assert batches == [2, 1, 2, 1]
+    assert reports == [(0, 0, 2), (0, 0, 3), (0, 0, 5), (0, 0, 6), (1, 4, 6)]
     labels, stages = discretize_stages(progress, scores["absolute_advantage"], stage_count=2, positive_ratio=0.5)
     assert labels.tolist() == [1, 0, 0, 1]
     assert [stage["positive_count"] for stage in stages] == [1, 1]

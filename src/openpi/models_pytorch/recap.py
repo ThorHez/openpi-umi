@@ -67,6 +67,27 @@ def distributional_value_loss(logits, targets, config):
     return -(1 - upper_weight) * lower_log_prob - upper_weight * upper_log_prob
 
 
+@dataclasses.dataclass(frozen=True)
+class EncodedProgressObservations:
+    """Reusable camera embeddings and context for a batch of observed frames."""
+
+    images: tuple[torch.Tensor, ...]
+    masks: tuple[torch.Tensor, ...]
+    tokens: torch.Tensor | None
+    token_mask: torch.Tensor | None
+    state: torch.Tensor
+
+    def select(self, indices):
+        indices = torch.as_tensor(indices, dtype=torch.long, device=self.state.device)
+        return EncodedProgressObservations(
+            tuple(image.index_select(0, indices) for image in self.images),
+            tuple(mask.index_select(0, indices) for mask in self.masks),
+            self.tokens.index_select(0, indices) if self.tokens is not None else None,
+            self.token_mask.index_select(0, indices) if self.token_mask is not None else None,
+            self.state.index_select(0, indices),
+        )
+
+
 class StageProgressEstimator(PI0Pytorch):
     """Kai0's paired stage-progress estimator with its native value-head names."""
 
@@ -80,6 +101,9 @@ class StageProgressEstimator(PI0Pytorch):
         ref_images, ref_masks, _, _, _ = self._preprocess_observation(reference, train=False)
         cur_images, cur_masks, tokens, token_mask, state = self._preprocess_observation(current, train=False)
         prefix = self.embed_prefix(ref_images + cur_images, ref_masks + cur_masks, tokens, token_mask)
+        return self._predict_from_prefix(prefix, state, actions)
+
+    def _predict_from_prefix(self, prefix, state, actions, *, use_sdpa=False):
         shape = (state.shape[0], self.config.action_horizon, self.config.action_dim)
         noise = self.sample_noise(shape, state.device)
         time = self.sample_time(state.shape[0], state.device)
@@ -89,11 +113,33 @@ class StageProgressEstimator(PI0Pytorch):
             weight = time[:, None, None]
             noise = weight * noise + (1 - weight) * actions
         suffix = self.embed_suffix(state, noise, time)
-        hidden = self._joint_suffix(prefix, suffix)[:, 0].float()
+        hidden = self._joint_suffix(prefix, suffix, use_sdpa=use_sdpa)[:, 0].float()
         return self.value_head(hidden).squeeze(-1)
 
     def predict_progress(self, reference, current):
         return self._predict(reference, current, None)
+
+    def encode_progress_observations(self, observation):
+        """Compute the visual features once for each unique frame in an annotation batch."""
+        images, masks, tokens, token_mask, state = self._preprocess_observation(observation, train=False)
+        return EncodedProgressObservations(self._embed_images(images), tuple(masks), tokens, token_mask, state)
+
+    def predict_progress_from_encoded(self, reference, current, *, use_sdpa=True):
+        """Score each pair with its own expert noise and time, reusing the camera features."""
+        images = reference.images + current.images
+        masks = reference.masks + current.masks
+        tokens = current.tokens
+        token_mask = current.token_mask
+        if use_sdpa and tokens is not None:
+            # Removing slots masked for every pair leaves active tokens and their RoPE positions unchanged.
+            active_views = torch.stack(masks).any(dim=1).tolist()
+            images = tuple(image for image, active in zip(images, active_views, strict=True) if active)
+            masks = tuple(mask for mask, active in zip(masks, active_views, strict=True) if active)
+            active_tokens = token_mask.any(dim=0)
+            tokens = tokens[:, active_tokens]
+            token_mask = token_mask[:, active_tokens]
+        prefix = self._assemble_prefix(images, masks, tokens, token_mask)
+        return self._predict_from_prefix(prefix, current.state, None, use_sdpa=use_sdpa)
 
     def forward(self, reference, current, targets, actions):
         prediction = self._predict(reference, current, actions)

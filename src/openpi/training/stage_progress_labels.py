@@ -1,7 +1,6 @@
 """Generate Kai0-style advantage labels in a derived LeRobot dataset."""
 
 import json
-import logging
 from pathlib import Path
 import shutil
 import tempfile
@@ -14,18 +13,23 @@ RECEIPT_NAME = "stage_advantage.json"
 SCORE_COLUMNS = ("absolute_value", "absolute_advantage", "relative_advantage")
 
 
-def _predict_batches(predict, reference, current, batch_size):
+def _predict_batches(predict, reference, current, batch_size, *, on_batch=None, batch_predictor=None):
     scores = np.empty(len(current), dtype=np.float32)
-    for start in range(0, len(current), batch_size):
+    starts = range(0, len(current), batch_size)
+    pairs = ((reference[start:start + batch_size], current[start:start + batch_size]) for start in starts)
+    predictions = (predict(*pair) for pair in pairs) if batch_predictor is None else batch_predictor(pairs)
+    for start, prediction in zip(starts, predictions, strict=True):
         stop = min(start + batch_size, len(current))
-        batch = np.asarray(predict(reference[start:stop], current[start:stop]), dtype=np.float32)
+        batch = np.asarray(prediction, dtype=np.float32)
         if batch.shape != (stop - start,) or not np.all(np.isfinite(batch)):
             raise ValueError("Stage progress estimator returned invalid pair scores")
         scores[start:stop] = batch
+        if on_batch is not None:
+            on_batch(stop - start)
     return scores
 
 
-def score_episodes(episodes, frame_count, predict, *, n_step, batch_size):
+def score_episodes(episodes, frame_count, predict, *, n_step, batch_size, progress=None, batch_predictor=None):
     """Score pairs and first-frame-anchored progress on complete episodes."""
     if n_step < 1 or batch_size < 1 or frame_count < 1:
         raise ValueError("Stage advantage requires positive frame, window and batch counts")
@@ -33,6 +37,14 @@ def score_episodes(episodes, frame_count, predict, *, n_step, batch_size):
     absolute_advantage = np.zeros_like(absolute_value)
     relative_advantage = np.zeros_like(absolute_value)
     seen = np.zeros(frame_count, dtype=bool)
+    completed_episodes = completed_frames = predicted_pairs = 0
+
+    def on_batch(count):
+        nonlocal predicted_pairs
+        predicted_pairs += count
+        progress(completed_episodes, completed_frames, predicted_pairs)
+
+    callback = on_batch if progress is not None else None
     for episode in episodes:
         if (episode.ndim != 1 or not len(episode) or np.any(episode < 0) or np.any(episode >= frame_count)
                 or np.any(seen[episode]) or len(np.unique(episode)) != len(episode)):
@@ -43,13 +55,20 @@ def score_episodes(episodes, frame_count, predict, *, n_step, batch_size):
         future = np.minimum(steps + n_step, len(episode) - 1)
         scale = n_step / (future - steps)
         reference = np.full(len(current), episode[0], dtype=episode.dtype)
-        absolute_value[episode[1:]] = _predict_batches(predict, reference, episode[1:], batch_size)
+        absolute_value[episode[1:]] = _predict_batches(
+            predict, reference, episode[1:], batch_size, on_batch=callback, batch_predictor=batch_predictor,
+        )
         absolute_advantage[current] = np.clip(
             (absolute_value[episode[future]] - absolute_value[current]) * scale, -1.0, 1.0
         )
         relative_advantage[current] = np.clip(
-            _predict_batches(predict, current, episode[future], batch_size) * scale, -1.0, 1.0
+            _predict_batches(predict, current, episode[future], batch_size, on_batch=callback,
+                             batch_predictor=batch_predictor) * scale, -1.0, 1.0
         )
+        if progress is not None:
+            completed_episodes += 1
+            completed_frames += len(episode)
+            progress(completed_episodes, completed_frames, predicted_pairs)
     if not seen.all():
         raise ValueError("Stage progress scoring did not cover every source frame")
     return {"absolute_value": absolute_value, "absolute_advantage": absolute_advantage,
@@ -146,10 +165,11 @@ def publish_labeled_copy(root, target, indices, columns, *, receipt, receipt_nam
     _prepare_destination(root, target)
     target.parent.mkdir(parents=True, exist_ok=True)
     features = {key: {"dtype": str(values.dtype), "shape": [1], "names": None} for key, values in columns.items()}
-    logging.info("Writing derived LeRobot dataset to %s", target)
+    print(f"正在写出派生 LeRobot 数据集 {target}", flush=True)
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".advantage-") as temporary:
         staged = Path(temporary) / "dataset"
         _copy_assets(root, staged)
+        print(f"数据文件已复制，正在为 {len(indices):,} 帧写入 Parquet 标注列", flush=True)
         _write_parquets(root, staged, indices, columns, features)
         info_path = staged / "meta" / "info.json"
         info = json.loads(info_path.read_text(encoding="utf-8"))
@@ -162,7 +182,7 @@ def publish_labeled_copy(root, target, indices, columns, *, receipt, receipt_nam
     return target
 
 
-def annotate_dataset(config, source, predict, output_dir, *, score_dataset=None):
+def annotate_dataset(config, source, predict, output_dir, *, score_dataset=None, progress=None, batch_predictor=None):
     """Publish a complete copy with stage labels after scoring succeeds."""
     root = source.root.resolve(strict=True)
     target = Path(output_dir).resolve() / DATASET_NAME
@@ -173,17 +193,25 @@ def annotate_dataset(config, source, predict, output_dir, *, score_dataset=None)
     positive_ratio = config.model.positive_ratio
     stage_count = config.model.stage_count
     indices = np.asarray(source.indices, dtype=np.int64)
-    logging.info("Scoring %d frames for stage advantage with a %d-frame window", len(indices), n_step)
-    columns = (score_episodes(source.episodes, len(indices), predict, n_step=n_step, batch_size=config.batch_size)
+    print(f"阶段优势标注开始打分，共 {len(source.episodes):,} 条轨迹、{len(indices):,} 帧，"
+          f"优势窗口 {n_step} 帧", flush=True)
+    columns = (score_episodes(source.episodes, len(indices), predict, n_step=n_step,
+                              batch_size=config.batch_size, progress=progress, batch_predictor=batch_predictor)
                if score_dataset is None else score_dataset())
+    print(f"正在用全量 {len(indices):,} 帧计算 {stage_count} 个阶段的正例阈值，"
+          f"目标正例比例 {positive_ratio:.1%}", flush=True)
     columns["is_positive"], stages = discretize_stages(
         source.progress, columns["absolute_advantage"], stage_count=stage_count, positive_ratio=positive_ratio
     )
+    for stage in stages:
+        threshold = f"{stage['threshold']:.6g}" if stage["threshold"] is not None else "无样本"
+        print(f"阶段 {stage['stage'] + 1}/{stage_count}，优势阈值 {threshold}，"
+              f"正例 {stage['positive_count']:,}/{stage['frame_count']:,} 帧", flush=True)
     receipt = {"schema_version": 1, "method": "kai0_stage_progress", "score": "absolute_advantage",
                "n_step": n_step, "positive_ratio": positive_ratio, "stage_count": stage_count,
                "frame_count": len(indices), "positive_count": int(columns["is_positive"].sum()), "stages": stages}
 
     publish_labeled_copy(root, target, indices, columns, receipt=receipt, receipt_name=RECEIPT_NAME)
-    logging.info("Stage advantage labeled %d of %d frames positive and published %s",
-                 receipt["positive_count"], receipt["frame_count"], target)
+    print(f"阶段优势标注完成，正例 {receipt['positive_count']:,}/{receipt['frame_count']:,} 帧，"
+          f"已发布 {target}", flush=True)
     return target

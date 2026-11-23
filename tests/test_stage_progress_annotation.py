@@ -30,7 +30,7 @@ def annotation(tmp_path, monkeypatch):
     values = torch.tensor([0.9, 0.25, 0.08, 0.3, 0.6, 0.0, 0.0, 0.19])
     episodes = (np.array([6, 1, 4, 0]), np.array([5, 2, 7]), np.array([3]))
     source = SimpleNamespace(root=root, indices=indices, progress=progress, episodes=episodes,
-                             observation=lambda row: values[row])
+                             observations=lambda rows: {row: values[row] for row in rows})
     parquet = Path("data/episodes.parquet")
     order = np.concatenate(episodes)
     pq.write_table(pa.table({"index": indices[order], "stage_progress_gt": progress[order]}), root / parquet)
@@ -52,7 +52,10 @@ def annotation(tmp_path, monkeypatch):
     def load(_, checkpoint_path, stage, device):
         assert checkpoint_path == checkpoint and stage == "stage_progress"
         loaded.append(str(device))
-        return SimpleNamespace(predict_progress=lambda reference, current: current - reference)
+        return SimpleNamespace(
+            encode_progress_observations=lambda values: SimpleNamespace(select=lambda indices: values[indices]),
+            predict_progress_from_encoded=lambda reference, current: current - reference,
+        )
 
     monkeypatch.setattr(runtime, "load_scoring_model", load)
     script = Path(__file__).resolve().parents[1] / "scripts/acp/lerobot_stage_progress_infer_pytorch.py"
@@ -61,17 +64,24 @@ def annotation(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("gpu_count", [2, 3])
 def test_parallel_annotation_balances_complete_episodes_and_applies_one_global_threshold(
-        annotation, tmp_path, monkeypatch, gpu_count):
+        annotation, tmp_path, monkeypatch, capsys, gpu_count):
     assignments = ((0,), (1, 2))
     if gpu_count == 3:
         annotation.source.episodes = (np.array([6, 1, 4]), np.array([5, 2, 7]), np.array([3, 0]))
         assignments = ((0,), (1,), (2,))
 
-    def spawn(worker, args, nprocs):
+    def spawn(worker, args, nprocs, *, join):
         assert nprocs == gpu_count
         assert args[2] == assignments
-        for rank in reversed(range(nprocs)):
+        assert join is False
+        ranks = iter(reversed(range(nprocs)))
+
+        def join_next(timeout):
+            rank = next(ranks)
             worker(rank, *args)
+            return rank == 0
+
+        return SimpleNamespace(join=join_next)
 
     monkeypatch.setattr(torch.multiprocessing, "spawn", spawn)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: gpu_count)
@@ -96,6 +106,62 @@ def test_parallel_annotation_balances_complete_episodes_and_applies_one_global_t
     assert table["is_positive"].to_pylist()[4:6] == [0, 0]
     assert list(parallel.parent.iterdir()) == [parallel]
 
+    logs = capsys.readouterr().out
+    for rank in range(gpu_count):
+        assert f"cuda:{rank} 正在加载检查点" in logs
+        assert f"cuda:{rank} 首批推理完成" in logs
+        assert f"cuda:{rank} 已保存" in logs
+    assert f"已收齐 {gpu_count} 张 GPU 的分片结果" in logs
+    first_result = "4/10 个帧对（40.0%）" if gpu_count == 2 else "2/10 个帧对（20.0%）"
+    assert f"总打分进度 {first_result}" in logs
+    assert "总打分进度 10/10 个帧对（100.0%）" in logs
+    assert "正在用全量 8 帧计算 2 个阶段的正例阈值" in logs
+    assert "正在写出派生 LeRobot 数据集" in logs
+    assert f"已发布 {parallel}" in logs
+
+
+def test_scoring_progress_reports_first_batch_periodic_update_and_completion(monkeypatch, capsys):
+    current = [0.0]
+    monkeypatch.setattr(stage_progress_annotation, "time", SimpleNamespace(monotonic=lambda: current[0]))
+    report = stage_progress_annotation._progress_reporter(torch.device("cuda", 1),
+                                                          (np.arange(4), np.arange(2)))
+    report(0, 0, 2)
+    current[0] = 5.0
+    report(0, 0, 4)
+    current[0] = 30.0
+    report(1, 4, 6)
+    current[0] = 31.0
+    report(2, 6, 8)
+
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 3
+    assert "cuda:1 首批推理完成" in lines[0] and "已推理 2/8 个帧对" in lines[0]
+    assert "已完成 1/2 条轨迹、4/6 帧" in lines[1] and "已推理 6/8 个帧对" in lines[1]
+    assert "（75.0%），按当前速度预计剩余打分 0:00:10" in lines[1]
+    assert "已完成 2/2 条轨迹、6/6 帧" in lines[2] and "已推理 8/8 个帧对" in lines[2]
+
+
+def test_predictor_batches_distinct_rows_and_reuses_recent_observations(annotation):
+    calls = []
+    fetch = annotation.source.observations
+
+    def observations(rows):
+        calls.append(rows)
+        return fetch(rows)
+
+    annotation.source.observations = observations
+    predict_batches = stage_progress_annotation._predictor(
+        annotation.config, annotation.source, annotation.config.pytorch_weight_path, torch.device("cpu")
+    )
+    first, second = predict_batches([
+        (np.array([0, 0, 0]), np.array([1, 2, 3])),
+        (np.array([2, 3, 3]), np.array([4, 5, 6])),
+    ])
+
+    assert calls == [[0, 1, 2, 3], [4, 5, 6]]
+    np.testing.assert_allclose(first, [-0.65, -0.82, -0.6], atol=1e-6)
+    np.testing.assert_allclose(second, [0.52, -0.3, -0.3], atol=1e-6)
+
 
 def test_dual_annotation_rejects_insufficient_visible_devices_or_scorable_episodes(
         annotation, tmp_path, monkeypatch):
@@ -114,7 +180,7 @@ def test_dual_annotation_rejects_insufficient_visible_devices_or_scorable_episod
 
 @pytest.mark.parametrize("failure", ["worker", "row_index"])
 def test_dual_annotation_does_not_publish_partial_or_misaligned_results(annotation, tmp_path, monkeypatch, failure):
-    def spawn(worker, args, nprocs):
+    def spawn(worker, args, nprocs, *, join):
         worker(0, *args)
         if failure == "worker":
             raise RuntimeError("worker failed")
@@ -122,6 +188,7 @@ def test_dual_annotation_does_not_publish_partial_or_misaligned_results(annotati
         annotation.source.indices[5] = -99
         worker(1, *args)
         annotation.source.indices[5] = 10
+        return SimpleNamespace(join=lambda *, timeout: True)
 
     monkeypatch.setattr(torch.multiprocessing, "spawn", spawn)
     output = tmp_path / "output"

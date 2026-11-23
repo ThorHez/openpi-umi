@@ -193,18 +193,17 @@ class PI0Pytorch(nn.Module):
         """Embed images with SigLIP and language tokens with embedding layer to prepare
         for PaliGemma transformer processing.
         """
+        return self._assemble_prefix(self._embed_images(images), img_masks, lang_tokens, lang_masks)
+
+    def _embed_images(self, images):
+        return tuple(self._apply_checkpoint(self.paligemma_with_expert.embed_image, image) for image in images)
+
+    def _assemble_prefix(self, image_embeddings, img_masks, lang_tokens, lang_masks):
         embs = []
         pad_masks = []
         att_masks = []
 
-        # Process images
-        for img, img_mask in zip(images, img_masks, strict=True):
-
-            def image_embed_func(img):
-                return self.paligemma_with_expert.embed_image(img)
-
-            img_emb = self._apply_checkpoint(image_embed_func, img)
-
+        for img_emb, img_mask in zip(image_embeddings, img_masks, strict=True):
             bsize, num_img_embs = img_emb.shape[:2]
 
             embs.append(img_emb)
@@ -314,7 +313,7 @@ class PI0Pytorch(nn.Module):
 
         return embs, pad_masks, att_masks, adarms_cond
 
-    def _joint_suffix(self, prefix, suffix):
+    def _joint_suffix(self, prefix, suffix, *, use_sdpa=False):
         prefix_embs, prefix_pad_masks, prefix_att_masks = prefix
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = suffix
         if (
@@ -325,13 +324,19 @@ class PI0Pytorch(nn.Module):
             prefix_embs = prefix_embs.to(dtype=torch.bfloat16)
 
         pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
-        att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
-
-        att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
         position_ids = torch.cumsum(pad_masks, dim=1) - 1
-
-        # Prepare attention masks
-        att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)
+        if use_sdpa and self.pi05 and prefix_pad_masks.shape[1] and bool(pad_masks.all()):
+            # Pi0.5 has one bidirectional prefix block and one full suffix block.
+            # Two unmasked SDPA calls express this layout and allow fused CUDA kernels.
+            att_2d_masks_4d = None
+        else:
+            att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
+            att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
+            length = att_2d_masks.shape[-1]
+            if use_sdpa and length % 8:
+                # Memory-efficient attention requires its bias row stride to be aligned.
+                att_2d_masks = F.pad(att_2d_masks, (0, 8 - length % 8))
+            att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)[..., :length]
 
         # Apply gradient checkpointing if enabled
         def forward_func(prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond):
@@ -342,6 +347,7 @@ class PI0Pytorch(nn.Module):
                 inputs_embeds=[prefix_embs, suffix_embs],
                 use_cache=False,
                 adarms_cond=[None, adarms_cond],
+                use_sdpa=use_sdpa,
             )
             return suffix_out
 

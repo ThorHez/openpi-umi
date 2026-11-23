@@ -11,6 +11,7 @@ from openpi.training import data_loader
 
 
 _INDEX_COLUMNS = ("index", "episode_index", "frame_index", "task_index")
+_ANNOTATION_VIDEO_BATCH_SIZE = 16
 
 
 def _integer_column(frames, key, size):
@@ -64,10 +65,63 @@ class StageProgressSource:
         self._dataset = data_loader.transform_dataset(dataset, self.data_config, skip_norm_stats=skip_norm_stats)
         self._image_keys = config.model.image_keys
         self._depth_keys = config.model.depth_keys
+        self._video_dataset = None
+        if type(raw_dataset) is data_loader.lerobot_dataset.LeRobotDataset:
+            video_keys = raw_dataset.meta.video_keys
+            if (video_keys and raw_dataset.image_transforms is None
+                    and not set(video_keys).intersection(raw_dataset.delta_indices or ())):
+                self._video_dataset = raw_dataset
+                self._episode_indices = episodes
+                self._frame_indices = frame_indices
+                self._prompt_transforms = dataset._transforms if dataset is not raw_dataset else ()
 
     def observation(self, row):
         sample = self._dataset[int(row)]
         return self._observation_fields(sample)
+
+    def observations(self, rows):
+        """Read annotation observations with one video decode per camera and adjacent frame group."""
+        rows = list(dict.fromkeys(map(int, rows)))
+        if len(rows) < 2 or self._video_dataset is None:
+            return {row: self.observation(row) for row in rows}
+
+        # PyAV decodes the entire timestamp span. Keep distant reference frames
+        # separate and bound the number of full-resolution images held at once.
+        starts = np.flatnonzero(
+            (np.diff(self._episode_indices[rows]) != 0) | (np.diff(self._frame_indices[rows]) != 1)
+        ) + 1
+        observations = {}
+        for group in np.split(np.asarray(rows), starts):
+            for start in range(0, len(group), _ANNOTATION_VIDEO_BATCH_SIZE):
+                batch = group[start:start + _ANNOTATION_VIDEO_BATCH_SIZE]
+                if len(batch) == 1:
+                    row = int(batch[0])
+                    observations[row] = self.observation(row)
+                else:
+                    observations.update(self._video_observations(batch.tolist()))
+        return observations
+
+    def _video_observations(self, rows):
+        dataset = self._video_dataset
+        items = {row: dataset.hf_dataset[row] for row in rows}
+        timestamps = [item["timestamp"].item() for item in items.values()]
+        videos = dataset._query_videos(
+            dict.fromkeys(dataset.meta.video_keys, timestamps), int(self._episode_indices[rows[0]])
+        )
+        for offset, row in enumerate(rows):
+            item = items[row]
+            if dataset.delta_indices is not None:
+                query_indices, padding = dataset._get_query_indices(row, int(self._episode_indices[row]))
+                item = {**item, **padding, **dataset._query_hf_dataset(query_indices)}
+            item = {**{key: frames[offset] for key, frames in videos.items()}, **item}
+            item["task"] = dataset.meta.tasks[item["task_index"].item()]
+            items[row] = item
+
+        samples = items
+        if self._prompt_transforms:
+            samples = data_loader.TransformedDataset(samples, self._prompt_transforms)
+        samples = data_loader.TransformedDataset(samples, self._dataset._transforms)
+        return {row: self._observation_fields(samples[row]) for row in rows}
 
     def observation_with_actions(self, row):
         sample = self._dataset[int(row)]
