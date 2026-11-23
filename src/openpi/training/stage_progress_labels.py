@@ -11,6 +11,7 @@ import numpy as np
 
 DATASET_NAME = "stage_advantage_dataset"
 RECEIPT_NAME = "stage_advantage.json"
+SCORE_COLUMNS = ("absolute_value", "absolute_advantage", "relative_advantage")
 
 
 def _predict_batches(predict, reference, current, batch_size):
@@ -161,7 +162,7 @@ def publish_labeled_copy(root, target, indices, columns, *, receipt, receipt_nam
     return target
 
 
-def annotate_dataset(config, source, predict, output_dir):
+def annotate_dataset(config, source, predict, output_dir, *, score_dataset=None):
     """Publish a complete copy with stage labels after scoring succeeds."""
     root = source.root.resolve(strict=True)
     target = Path(output_dir).resolve() / DATASET_NAME
@@ -173,7 +174,8 @@ def annotate_dataset(config, source, predict, output_dir):
     stage_count = config.model.stage_count
     indices = np.asarray(source.indices, dtype=np.int64)
     logging.info("Scoring %d frames for stage advantage with a %d-frame window", len(indices), n_step)
-    columns = score_episodes(source.episodes, len(indices), predict, n_step=n_step, batch_size=config.batch_size)
+    columns = (score_episodes(source.episodes, len(indices), predict, n_step=n_step, batch_size=config.batch_size)
+               if score_dataset is None else score_dataset())
     columns["is_positive"], stages = discretize_stages(
         source.progress, columns["absolute_advantage"], stage_count=stage_count, positive_ratio=positive_ratio
     )

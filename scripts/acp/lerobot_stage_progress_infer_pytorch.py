@@ -2,7 +2,6 @@
 
 import argparse
 import dataclasses
-import functools
 import json
 import os
 from pathlib import Path
@@ -10,13 +9,11 @@ import runpy
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
-import numpy as np
-import torch
-
 from openpi.training import recap_pytorch
 
 
 init_wandb = recap_pytorch.init_wandb
+PLATFORM_STAGE_ANNOTATION_MULTI_GPU_VERSION = 1
 
 
 def _stage_progress_checkpoint(path):
@@ -42,33 +39,18 @@ def _stage_progress_checkpoint(path):
     return checkpoint
 
 
-def main(config, *, output_dir=None, worker_setup=None, device=None):
+def main(config, *, output_dir=None, worker_setup=None, device=None, gpu_count=1):
     if config.recap_training_stage != "stage_annotation" or config.pytorch_weight_path is None:
         raise ValueError("Kai0 标注需要 stage_annotation 配置和已训练的进度模型权重")
     if hasattr(config.data, "datasets") or config.batch_size < 1:
         raise ValueError("Kai0 标注需要单个 LeRobot 数据集和正数 batch")
     checkpoint = _stage_progress_checkpoint(config.pytorch_weight_path)
 
-    from openpi.training import data_loader, stage_progress, stage_progress_labels
-
-    if worker_setup is not None:
-        config = worker_setup(config)
-    device = recap_pytorch._device(0) if device is None else torch.device(device)
-    torch.manual_seed(config.seed)
-    source = stage_progress.StageProgressSource(config, skip_norm_stats=True)
-    model = recap_pytorch.load_scoring_model(config, checkpoint, "stage_progress", device)
-    collate = functools.partial(data_loader._collate_fn, image_keys=config.model.image_keys,
-                                depth_keys=config.model.depth_keys)
-
-    @torch.inference_mode()
-    def predict(reference, current):
-        samples = {int(row): source.observation(row) for row in np.union1d(reference, current)}
-        ref = recap_pytorch.torch_observation(collate([samples[int(row)] for row in reference]), device)
-        cur = recap_pytorch.torch_observation(collate([samples[int(row)] for row in current]), device)
-        return model.predict_progress(ref, cur).detach().float().cpu().reshape(-1).numpy()
+    from openpi.training import stage_progress_annotation
 
     output = Path(config.checkpoint_base_dir).parent if output_dir is None else Path(output_dir)
-    return stage_progress_labels.annotate_dataset(config, source, predict, output)
+    return stage_progress_annotation.run(config, checkpoint, output, gpu_count=gpu_count, device=device,
+                                         worker_setup=worker_setup)
 
 
 def cli():
@@ -79,11 +61,12 @@ def cli():
     parser.add_argument("--checkpoint-dir", required=True, type=Path)
     parser.add_argument("--dataset-root", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path, help="在该目录下生成 stage_advantage_dataset")
-    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--batch-size", type=int, default=16, help="每张卡上每个推理批次的样本数")
     parser.add_argument("--n-step", type=int)
     parser.add_argument("--positive-ratio", type=float)
     parser.add_argument("--stage-count", type=int)
     parser.add_argument("--device")
+    parser.add_argument("--gpu-count", type=int, default=1, help="同机标注 GPU 数量，最多使用可见的 CUDA 卡数")
     args = parser.parse_args()
     if args.config_file:
         path = args.config_file.resolve(strict=True)
@@ -99,7 +82,7 @@ def cli():
     config = dataclasses.replace(config, data=dataclasses.replace(config.data, repo_id=str(args.dataset_root.resolve(strict=True))),
                                  model=dataclasses.replace(config.model, **settings), batch_size=args.batch_size,
                                  pytorch_weight_path=str(args.checkpoint_dir), recap_training_stage="stage_annotation")
-    print(main(config, output_dir=args.output_dir, device=args.device))
+    print(main(config, output_dir=args.output_dir, device=args.device, gpu_count=args.gpu_count))
 
 
 if __name__ == "__main__":
