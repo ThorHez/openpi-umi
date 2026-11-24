@@ -543,11 +543,14 @@ class BuilderTests(unittest.TestCase):
         class Pi0GripperConfig(Pi0Config):
             gripper_binary_indices: tuple[int, ...] | None = None
         class Pi0ValueConfig(Pi0Config):pass
+        @dataclasses.dataclass
+        class Pi0StageProgressConfig(Pi0Config):
+            stage_count: int = 1
         class Pi0MemConfig(Pi0Config):pass
         class Pi0RTCConfig(Pi0Config):pass
         self.models = types.SimpleNamespace(Pi0Config=Pi0Config, Pi0ValueConfig=Pi0ValueConfig,
                                             Pi0GripperConfig=Pi0GripperConfig, Pi0MemConfig=Pi0MemConfig,
-                                            Pi0RTCConfig=Pi0RTCConfig)
+                                            Pi0RTCConfig=Pi0RTCConfig, Pi0StageProgressConfig=Pi0StageProgressConfig)
         @dataclasses.dataclass(frozen=True)
         class DataConfig:
             repo_id: str
@@ -575,7 +578,8 @@ class BuilderTests(unittest.TestCase):
         training = types.ModuleType("openpi.training");training.__path__ = [];package.training = training
         modules = {"openpi": package, "openpi.transforms": transforms, "openpi.models": models,
                    "openpi.training": training, "openpi.training.composed_processing": COMPOSED}
-        for name, value in (("pi0_config", Pi0Config), ("pi0_gripper", Pi0GripperConfig), ("pi0_value", Pi0ValueConfig), ("tokenizer", PaligemmaTokenizer)):
+        for name, value in (("pi0_config", Pi0Config), ("pi0_gripper", Pi0GripperConfig), ("pi0_value", Pi0ValueConfig),
+                            ("pi0_stage_progress", Pi0StageProgressConfig), ("tokenizer", PaligemmaTokenizer)):
             module = types.ModuleType("openpi.models." + name)
             setattr(module, "PaligemmaTokenizer" if name == "tokenizer" else value.__name__, value)
             setattr(models, name, module);modules[module.__name__] = module
@@ -616,6 +620,20 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(self.build(spec, action_shape=[10]).action_sequence_keys, ("actions",))
         with self.assertRaises(ValueError):self.build(spec, action_shape=[15, 10])
         with self.assertRaises(ValueError):self.build(spec, action_shape=[16, 9])
+
+    def test_global_stage_annotation_pipeline_accepts_unlabeled_observations(self):
+        spec = composition()
+        model = self.models.Pi0StageProgressConfig(stage_count=1)
+        data = self.build(spec, model=model, stage="stage_annotation")
+        sample = self.sample(spec)
+        for transform in (*data.repack_transforms.inputs, *data.data_transforms.inputs, *data.model_transforms.inputs):
+            sample = transform(sample)
+        self.assertIn("tokenized_prompt", sample)
+        self.assertNotIn("stage_progress_gt", sample)
+        with self.assertRaisesRegex(ValueError, "阶段进度训练需要显式"):
+            self.build(spec, model=model, stage="stage_progress")
+        with self.assertRaisesRegex(ValueError, "stage_count=1"):
+            self.build(spec, model=self.models.Pi0StageProgressConfig(stage_count=2), stage="stage_annotation")
 
     def test_builder_carries_augmentation_without_applying_it_to_composed_pixels(self):
         spec = composition()

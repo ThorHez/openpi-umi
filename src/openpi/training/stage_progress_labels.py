@@ -76,12 +76,18 @@ def score_episodes(episodes, frame_count, predict, *, n_step, batch_size, progre
 
 
 def discretize_stages(progress, scores, *, stage_count, positive_ratio):
-    """Rank by absolute advantage within the human-labeled progress intervals."""
-    if (progress.shape != scores.shape or progress.ndim != 1 or not np.all(np.isfinite(progress))
-            or not np.all(np.isfinite(scores)) or np.any((progress < 0) | (progress > 1))
-            or stage_count < 1 or not 0 < positive_ratio <= 1):
+    """Rank absolute advantage globally or within human-labeled progress intervals."""
+    if scores.ndim != 1 or not np.all(np.isfinite(scores)) or stage_count < 1 or not 0 < positive_ratio <= 1:
         raise ValueError("Invalid progress values, scores, stage count or positive ratio")
-    stage_indices = np.minimum((progress * stage_count).astype(np.int64), stage_count - 1)
+    if progress is None:
+        if stage_count != 1:
+            raise ValueError("Stage advantage requires ground-truth progress for multiple stages")
+        stage_indices = np.zeros(len(scores), dtype=np.int64)
+    else:
+        if (progress.shape != scores.shape or progress.ndim != 1 or not np.all(np.isfinite(progress))
+                or np.any((progress < 0) | (progress > 1))):
+            raise ValueError("Invalid progress values, scores, stage count or positive ratio")
+        stage_indices = np.minimum((progress * stage_count).astype(np.int64), stage_count - 1)
     labels = np.zeros(len(scores), dtype=np.int64)
     stages = []
     for stage in range(stage_count):

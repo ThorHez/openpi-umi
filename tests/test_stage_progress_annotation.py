@@ -63,8 +63,14 @@ def annotation(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("gpu_count", [2, 3])
+@pytest.mark.parametrize("stage_count", [1, 2])
 def test_parallel_annotation_balances_complete_episodes_and_applies_one_global_threshold(
-        annotation, tmp_path, monkeypatch, capsys, gpu_count):
+        annotation, tmp_path, monkeypatch, capsys, gpu_count, stage_count):
+    annotation.config.model.stage_count = stage_count
+    if stage_count == 1:
+        annotation.source.progress = None
+        path = annotation.source.root / annotation.parquet
+        pq.write_table(pq.read_table(path).drop(["stage_progress_gt"]), path)
     assignments = ((0,), (1, 2))
     if gpu_count == 3:
         annotation.source.episodes = (np.array([6, 1, 4]), np.array([5, 2, 7]), np.array([3, 0]))
@@ -102,8 +108,12 @@ def test_parallel_annotation_balances_complete_episodes_and_applies_one_global_t
     assert (parallel / receipt).read_bytes() == (single / receipt).read_bytes()
     # All positive first-stage rows come from the faster episode. Computing
     # each shard's threshold independently would also label its slower peer.
-    assert table["is_positive"].to_pylist()[:2] == [1, 1]
-    assert table["is_positive"].to_pylist()[4:6] == [0, 0]
+    if stage_count == 2:
+        assert table["is_positive"].to_pylist()[:2] == [1, 1]
+        assert table["is_positive"].to_pylist()[4:6] == [0, 0]
+    else:
+        assert "stage_progress_gt" not in table.column_names
+        assert table["is_positive"].to_pylist().count(1) == 4
     assert list(parallel.parent.iterdir()) == [parallel]
 
     logs = capsys.readouterr().out
@@ -115,7 +125,7 @@ def test_parallel_annotation_balances_complete_episodes_and_applies_one_global_t
     first_result = "4/10 个帧对（40.0%）" if gpu_count == 2 else "2/10 个帧对（20.0%）"
     assert f"总打分进度 {first_result}" in logs
     assert "总打分进度 10/10 个帧对（100.0%）" in logs
-    assert "正在用全量 8 帧计算 2 个阶段的正例阈值" in logs
+    assert f"正在用全量 8 帧计算 {stage_count} 个阶段的正例阈值" in logs
     assert "正在写出派生 LeRobot 数据集" in logs
     assert f"已发布 {parallel}" in logs
 

@@ -18,7 +18,7 @@ class Pi0StageProgressConfig(pi0_config.Pi0Config):
     discrete_state_input: bool = False
     n_step: int = 50
     positive_ratio: float = 0.3
-    stage_count: int = 2
+    stage_count: int = 1
 
     def __post_init__(self):
         super().__post_init__()

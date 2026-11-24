@@ -1,5 +1,6 @@
 """LeRobot frame indexing and same-episode pairs for stage-progress learning."""
 
+import dataclasses
 from pathlib import Path
 import random
 
@@ -28,12 +29,23 @@ class StageProgressSource:
     def __init__(self, config, *, skip_norm_stats=False):
         if hasattr(config.data, "datasets"):
             raise ValueError("阶段进度训练只支持一组 LeRobot 数据")
-        resolved = config.data.create(config.assets_dirs, config.model)
+        global_annotation = (getattr(config, "recap_training_stage", None) == "stage_annotation"
+                             and config.model.stage_count == 1)
+        factory = config.data
+        if global_annotation and isinstance(getattr(factory, "composition", None), dict):
+            # Exported estimator configs retain their supervision mapping. Global
+            # annotation only needs observations, including on an unlabeled source.
+            composition = dict(factory.composition)
+            composition["aux_keys"] = [key for key in composition["aux_keys"]
+                                       if key != composed_processing.STAGE_PROGRESS_AUX_KEY]
+            composition.pop("stage_progress_key", None)
+            factory = dataclasses.replace(factory, composition=composition, training_stage="stage_annotation")
+        resolved = factory.create(config.assets_dirs, config.model)
         self.data_config = data_loader._apply_global_normalization(resolved, config)
         repack = next((transform for transform in self.data_config.repack_transforms.inputs
                        if isinstance(transform, composed_processing.LeRobotComposedRepack)), None)
         progress_key = composed_processing.stage_progress_source_key(repack.composition if repack is not None else {})
-        source_columns = (*_INDEX_COLUMNS, progress_key)
+        source_columns = _INDEX_COLUMNS if global_annotation else (*_INDEX_COLUMNS, progress_key)
         if not self.data_config.repo_id or self.data_config.rlds_data_dir is not None:
             raise ValueError("阶段进度训练需要本地 LeRobot 数据集")
         self.root = Path(self.data_config.repo_id).resolve(strict=True)
@@ -51,11 +63,13 @@ class StageProgressSource:
         frame_indices = _integer_column(columns, "frame_index", size)
         if np.unique(self.indices).size != size:
             raise ValueError("阶段进度数据的全局 index 必须唯一")
-        progress = np.asarray(columns[progress_key])
-        if (progress.shape not in {(size,), (size, 1)} or progress.dtype.kind not in "iuf"
-                or not np.all(np.isfinite(progress)) or np.any((progress < 0) | (progress > 1))):
-            raise ValueError(f"{progress_key} 必须是 [0, 1] 内的有限数值标量")
-        self.progress = progress.astype(np.float32, copy=False).reshape(-1)
+        self.progress = None
+        if not global_annotation:
+            progress = np.asarray(columns[progress_key])
+            if (progress.shape not in {(size,), (size, 1)} or progress.dtype.kind not in "iuf"
+                    or not np.all(np.isfinite(progress)) or np.any((progress < 0) | (progress > 1))):
+                raise ValueError(f"{progress_key} 必须是 [0, 1] 内的有限数值标量")
+            self.progress = progress.astype(np.float32, copy=False).reshape(-1)
 
         ordered_rows = np.lexsort((frame_indices, episodes))
         boundaries = np.flatnonzero(np.diff(episodes[ordered_rows])) + 1

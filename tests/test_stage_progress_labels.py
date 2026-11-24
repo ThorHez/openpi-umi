@@ -30,6 +30,16 @@ def test_anchored_and_direct_advantages_include_the_short_tail():
     assert [stage["positive_count"] for stage in stages] == [1, 1]
 
 
+def test_global_advantage_threshold_does_not_require_progress():
+    scores = np.array([0.1, 0.8, 0.4, 0.7], dtype=np.float32)
+    labels, stages = discretize_stages(None, scores, stage_count=1, positive_ratio=0.5)
+    assert labels.tolist() == [0, 1, 0, 1]
+    assert stages == [{"stage": 0, "frame_count": 4, "positive_count": 2,
+                       "threshold": float(np.quantile(scores, 0.5))}]
+    with pytest.raises(ValueError, match="requires ground-truth progress"):
+        discretize_stages(None, scores, stage_count=2, positive_ratio=0.5)
+
+
 @pytest.mark.parametrize("invalid_index", [False, True])
 def test_derived_dataset_joins_indices_and_preserves_task_metadata(tmp_path, invalid_index):
     root = tmp_path / "source"

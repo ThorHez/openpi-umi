@@ -184,14 +184,18 @@ def test_standalone_annotation_publishes_using_the_selected_checkpoint(tmp_path,
         seed=1, data=SimpleNamespace(repo_id=source), model=SimpleNamespace(n_step=1, stage_count=1, positive_ratio=0.5,
                                                                            image_keys=(), depth_keys=()))
     dataset = SimpleNamespace(root=source, indices=np.array([17, 42]), episodes=(np.arange(2),),
-                              progress=np.array([0.0, 1.0]), observation=torch.tensor)
+                              progress=np.array([0.0, 1.0]),
+                              observations=lambda rows: {row: torch.tensor(row) for row in rows})
     monkeypatch.setattr(training, "stage_progress", SimpleNamespace(StageProgressSource=lambda cfg, **_: dataset), raising=False)
     monkeypatch.setattr(training, "data_loader", SimpleNamespace(_collate_fn=lambda rows, **_: torch.stack(rows)), raising=False)
     monkeypatch.setattr(recap_pytorch, "torch_observation", lambda rows, device: rows.to(device))
 
     def load_scorer(cfg, path, stage, device):
         assert cfg is config and path == checkpoint and stage == "stage_progress" and device.type == "cpu"
-        return SimpleNamespace(predict_progress=lambda reference, current: (current - reference).float())
+        return SimpleNamespace(
+            encode_progress_observations=lambda values: SimpleNamespace(select=lambda indices: values[indices]),
+            predict_progress_from_encoded=lambda reference, current: (current - reference).float(),
+        )
 
     monkeypatch.setattr(recap_pytorch, "load_scoring_model", load_scorer)
     output = tmp_path / "annotation"

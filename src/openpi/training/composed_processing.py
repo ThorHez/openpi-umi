@@ -582,11 +582,13 @@ def composition_runtime_contract(factory, model_config, *, norm_stats=False):
     spec = normalize_composition(factory.composition, norm_stats=norm_stats)
     stage = factory.training_stage
     state_layout = spec["model_transform"]
-    if stage == "stage_progress":
+    if stage in ("stage_progress", "stage_annotation"):
         from openpi.models import pi0_stage_progress
 
         if type(model_config) is not pi0_stage_progress.Pi0StageProgressConfig:
-            _fail("阶段进度估计器与 stage_progress 训练阶段必须一致", "COMPOSITION_STAGE_UNSUPPORTED")
+            _fail("阶段进度估计器与阶段进度训练或标注必须一致", "COMPOSITION_STAGE_UNSUPPORTED")
+        if stage == "stage_annotation" and model_config.stage_count != 1:
+            _fail("全局阶段优势标注需要 stage_count=1；多阶段标注需要阶段进度监督", "COMPOSITION_STAGE_UNSUPPORTED")
     elif not (
         type(model_config) in {pi0_config.Pi0Config, pi0_gripper.Pi0GripperConfig, pi0_value.Pi0ValueConfig}
         or state_layout == "kai0_pad32" and type(model_config) is pi0_config.Pi0RTCConfig
@@ -615,7 +617,7 @@ def composition_runtime_contract(factory, model_config, *, norm_stats=False):
     state_dim = sum(field["width"] for field in spec["state_fields"])
     if not pi05 and spec["state_history"] * state_dim > action_dim:
         _fail("Pi0 展平后状态宽度超过模型 action_dim，禁止静默截断", "COMPOSITION_MODEL_UNSUPPORTED")
-    if not isinstance(stage, str) or stage not in {"sft", "value", "stage_progress", "offline_rl", "uot"}:
+    if not isinstance(stage, str) or stage not in {"sft", "value", "stage_progress", "stage_annotation", "offline_rl", "uot"}:
         _fail("组合处理不支持此训练阶段", "COMPOSITION_STAGE_UNSUPPORTED")
     if not norm_stats and state_layout != "standard" and (
             not pi05 or stage != "sft" or not getattr(model_config, "discrete_state_input", False)):
