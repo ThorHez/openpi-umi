@@ -65,8 +65,8 @@ def initialize_checkpoint_dir(
     return mngr, resuming
 
 
-def _save_norm_assets(directory: epath.Path, configs) -> None:
-    """Validate every target before writing; shared assets are saved just once."""
+def _norm_assets(configs):
+    """Collect one normalization document for each distinct checkpoint asset."""
     pending = {}
     for config in configs:
         stats = config.norm_stats
@@ -99,9 +99,39 @@ def _save_norm_assets(directory: epath.Path, configs) -> None:
     files = [pathlib.PurePosixPath(asset_id) / "norm_stats.json" for asset_id in pending]
     if any(left in right.parents for left in files for right in files if left != right):
         raise ValueError("Normalization asset paths conflict with another statistics file")
+    return pending
+
+
+def _save_norm_assets(directory: epath.Path, configs) -> None:
+    """Validate every target before writing; shared assets are saved just once."""
+    pending = _norm_assets(configs)
     for asset_id, (_, stats, metadata, method) in pending.items():
         explicit = {"normalization_method": method} if method is not None else {}
         _normalize.save(directory / asset_id, stats, shared_normalization=metadata, **explicit)
+
+
+def _data_configs(loader: _data_loader.DataLoader):
+    return loader.data_configs() if hasattr(loader, "data_configs") else [loader.data_config()]
+
+
+def validate_resume_normalization(source: pathlib.Path, loader: _data_loader.DataLoader) -> None:
+    """Require the original checkpoint's statistics and normalization formula."""
+    directory = source / "assets"
+    try:
+        expected = {
+            directory / asset_id / "norm_stats.json": identity
+            for asset_id, (identity, _, _, _) in _norm_assets(_data_configs(loader)).items()
+        }
+        if set(directory.rglob("norm_stats.json")) != expected.keys():
+            raise ValueError("normalization assets differ")
+        for path, identity in expected.items():
+            if path.resolve(strict=True) != path:
+                raise ValueError(f"normalization asset uses a link: {path.relative_to(directory)}")
+            saved = json.dumps(json.loads(path.read_text()), sort_keys=True, allow_nan=False)
+            if saved != identity:
+                raise ValueError(f"statistics, formula or shared provenance differ: {path.relative_to(directory)}")
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"RESUME_CHECKPOINT_NORM_MISMATCH: {exc}") from exc
 
 
 def save_state(
@@ -111,8 +141,7 @@ def save_state(
     step: int,
 ):
     def save_assets(directory: epath.Path):
-        configs = data_loader.data_configs() if hasattr(data_loader, "data_configs") else [data_loader.data_config()]
-        _save_norm_assets(directory, configs)
+        _save_norm_assets(directory, _data_configs(data_loader))
 
     # Split params that can be used for inference into a separate item.
     with at.disable_typechecking():

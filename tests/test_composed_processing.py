@@ -78,6 +78,21 @@ def composite_composition():
 
 
 class SchemaTests(unittest.TestCase):
+    def test_single_arm_accepts_right_only_and_rejects_conflicting_sides(self):
+        spec = composition()
+        for field in spec["state_fields"] + spec["action_layout"]:
+            field["arm"] = "right"
+        self.assertEqual(COMPOSED.normalize_composition(spec), spec)
+
+        mixed = deepcopy(spec)
+        mixed["action_layout"][0]["arm"] = "left"
+        with self.assertRaisesRegex(ValueError, "只能属于同一侧机械臂"):
+            COMPOSED.normalize_composition(mixed)
+
+        for field in spec["state_fields"]:
+            field["arm"] = "shared"
+        self.assertEqual(COMPOSED.normalize_composition(spec), spec)
+
     def test_schema_is_complete_strict_and_does_not_import_numpy_or_training_backends(self):
         result = subprocess.run([sys.executable, "-I", "-c",
             "import runpy,sys;runpy.run_path(" + repr(str(MODULE_PATH)) + ");assert 'numpy' not in sys.modules;assert 'jax' not in sys.modules"],
@@ -133,6 +148,19 @@ class SchemaTests(unittest.TestCase):
                             COMPOSED.normalize_composition(spec)
                     self.assertEqual(COMPOSED.normalize_composition(spec, norm_stats=True),
                                      COMPOSED.normalize_composition(legacy, norm_stats=True))
+
+    def test_camera_slot_names_use_trimmed_ascii_identifiers(self):
+        spec = composition(bimanual=True)
+        for slot in ("Camera-1_wrist", "3d", "a" * 256):
+            spec["cameras"][0]["slot"] = " \u00a0" + slot + "\ufeff "
+            self.assertEqual(COMPOSED.normalize_composition(spec)["cameras"][0]["slot"], slot)
+        for slot in ("", "-wrist", "_wrist", "cam.front", "cam/front", "摄像头", "a" * 257):
+            spec["cameras"][0]["slot"] = slot
+            with self.subTest(slot=slot), self.assertRaisesRegex(ValueError, "模型视觉槽位"):
+                COMPOSED.normalize_composition(spec)
+        spec["cameras"][0]["slot"] = " right_wrist_0_rgb "
+        with self.assertRaisesRegex(ValueError, "模型视觉槽位不能重复"):
+            COMPOSED.normalize_composition(spec)
 
     def test_shared_action_mask_canonicalizes_uniform_values_and_keeps_stats_projection(self):
         legacy = composite_composition()
@@ -297,6 +325,22 @@ class NumericTests(unittest.TestCase):
 
     def apply(self, spec, data, horizon=16, action_dim=32):
         return COMPOSED.ComposedInputs(spec, horizon, action_dim)(COMPOSED.ComposedRepack(spec)(data))
+
+    def test_right_only_state_and_shared_action_are_repacked_without_conversion(self):
+        spec = composition()
+        spec.update(state_history=1, action_representation="composite", rotation_representation="")
+        spec["state_fields"] = [
+            {"key": "observation.robot0_eef_pos_wrt_start", "arm": "right", "kind": "position", "width": 3, "normalize": True},
+            {"key": "observation.robot0_eef_rot_6d_wrt_start", "arm": "right", "kind": "rotation", "width": 6, "normalize": False},
+            {"key": "observation.robot0_gripper_width", "arm": "right", "kind": "gripper", "width": 1, "normalize": False},
+        ]
+        spec["action_layout"] = [{"arm": "shared", "kind": "shared", "width": 10, "normalize": True}]
+
+        sample = self.sample(spec)
+        result = self.apply(spec, sample)
+        expected_state = np.concatenate([sample[field["key"]] for field in spec["state_fields"]], axis=-1)
+        np.testing.assert_array_equal(result["state"], expected_state)
+        np.testing.assert_array_equal(result["actions"], sample[spec["action_key"]])
 
     def test_single_and_bimanual_umi_horizon1_are_numerically_equivalent(self):
         config_tree = ast.parse((ROOT / "src/openpi/training/config.py").read_text())
@@ -805,6 +849,74 @@ class BuilderTests(unittest.TestCase):
                             with self.assertRaisesRegex(ValueError, "CHW/TCHW"):
                                 config.repack_transforms.inputs[0](bad)
 
+    def test_dynamic_views_include_actual_and_selected_slots_in_stable_order(self):
+        spec = composition(bimanual=True)
+        spec["cameras"].append({**spec["cameras"][0], "key": "head", "slot": "base_0_rgb"})
+        default = self.build(spec, sample_only=True)
+        sample = self.sample(spec)
+        result = default.data_transforms.inputs[0](default.repack_transforms.inputs[0](sample))
+        self.assertEqual(tuple(result["image"]), COMPOSED.DEFAULT_SLOTS)
+
+        # Non-legacy slots are sorted even if source row or model order differs.
+        extra_slots = tuple(f"Cam-{index:02d}" for index in reversed(range(18)))
+        for slot in extra_slots:
+            spec["cameras"].append({**spec["cameras"][0], "key": f"observation.images.{slot}", "slot": slot})
+        expected_order = (*COMPOSED.DEFAULT_SLOTS, *sorted(extra_slots))
+        extended = self.build(spec, sample_only=True)
+        sample = self.sample(spec)
+        result = extended.data_transforms.inputs[0](extended.repack_transforms.inputs[0](sample))
+        self.assertEqual(extended.data_transforms.inputs[0].model_slots, tuple(sorted(expected_order)))
+        self.assertEqual(tuple(result["image"]), expected_order)
+        self.assertTrue(all(result["image_mask"].values()))
+        for slot in extra_slots:
+            np.testing.assert_array_equal(result["image"][slot], sample[f"observation.images.{slot}"].transpose(1, 2, 0))
+
+        # A mixed-source model can explicitly select a view absent in this source.
+        model = self.models.Pi0Config(image_keys=("second_source", *reversed(expected_order)))
+        explicit = self.build(spec, model=model, sample_only=True)
+        result = explicit.data_transforms.inputs[0](explicit.repack_transforms.inputs[0](sample))
+        self.assertEqual(explicit.data_transforms.inputs[0].model_slots, model.image_keys)
+        self.assertEqual(tuple(result["image"]), (*expected_order, "second_source"))
+        self.assertFalse(result["image_mask"]["second_source"])
+        np.testing.assert_array_equal(result["image"]["second_source"], 0)
+
+    def test_rendered_depth_uses_codec_layout_and_preserves_channel_values(self):
+        for dtype, layout, history in (("video", "chw", False), ("image", "hwc", True)):
+            with self.subTest(dtype=dtype, layout=layout, history=history):
+                spec = composition()
+                camera = {**spec["cameras"][0], "key": "head_depth", "slot": "head-Range", "kind": "depth",
+                          "layout": layout, "time_index": -1 if history else None,
+                          "depth_min": 100, "depth_max": 300}
+                spec["cameras"].append(camera)
+                frame_shape = [3, 4, 5] if layout == "chw" else [4, 5, 3]
+                shape = [2, *frame_shape] if history else frame_shape
+                features = {"head_depth": {"dtype": dtype, "shape": shape}}
+                selected = self.models.Pi0Config(depth_keys=(camera["slot"],))
+                config = self.build(spec, model=selected, features=features, sample_only=True)
+                processor = config.data_transforms.inputs[0]
+                self.assertEqual(processor.rendered_depth_keys, ("head_depth",))
+                self.assertEqual(processor.model_slots, (*COMPOSED.DEFAULT_SLOTS, camera["slot"]))
+                sample = self.sample(spec)
+                pixels = np.broadcast_to(np.array([0.0, 0.5, 1.0], dtype=np.float32)[:, None, None], (3, 4, 5))
+                sample["head_depth"] = np.stack([np.zeros_like(pixels), pixels]) if history else pixels
+                result = processor(config.repack_transforms.inputs[0](sample))
+                depth = result["image"][camera["slot"]]
+                self.assertEqual(depth.dtype, np.uint8)
+                np.testing.assert_array_equal(depth, np.broadcast_to([0, 127, 255], (4, 5, 3)))
+                self.assertTrue(result["image_mask"][camera["slot"]])
+                invalid = {**sample, "head_depth": sample["head_depth"].astype(np.uint16)}
+                with self.assertRaisesRegex(ValueError, "三通道深度图仅支持"):
+                    processor(config.repack_transforms.inputs[0](invalid))
+                with self.assertRaisesRegex(ValueError, "depth_keys"):
+                    self.build(spec, features=features, sample_only=True)
+
+                numeric = self.build(spec, model=selected, features={"head_depth": {"dtype": "float32", "shape": shape}},
+                                     sample_only=True)
+                if layout == "hwc":
+                    sample["head_depth"] = np.moveaxis(sample["head_depth"], -3, -1)
+                with self.assertRaisesRegex(ValueError, "只能有一个显式通道"):
+                    numeric.data_transforms.inputs[0](numeric.repack_transforms.inputs[0](sample))
+
     def test_sample_config_keeps_raw_numeric_and_depth_arrays_on_their_original_contract(self):
         for kind, dtype, layout, shape in (("rgb", "float32", "hwc", [4, 5, 3]),
                                           ("depth", "image", "hwc", [4, 5, 1])):
@@ -874,7 +986,7 @@ class BuilderTests(unittest.TestCase):
             "action_dim": 32, "action_horizon": 16, "raw_state_dim": 16, "raw_action_dim": 10,
             "state_history": 2, "normalization": "quantile", "acp_dropout": 0.1,
             "action_loss_mask": [1.0] * 10 + [0.0] * 22,
-            "image_keys": list(COMPOSED.SLOTS), "depth_keys": [],
+            "image_keys": list(COMPOSED.DEFAULT_SLOTS), "depth_keys": [],
             "action_sequence_keys": ["actions"], "action_metadata_sha256": hashlib.sha256(source.read_bytes()).hexdigest()})
         source.write_text(json.dumps({"features": {"actions": {"shape": [16, 10]}}}))
         self.assertEqual(COMPOSED.composition_runtime_contract(factory, model)["action_sequence_keys"], [])
@@ -950,6 +1062,35 @@ class BuilderTests(unittest.TestCase):
                     ValueError, "COMPOSITION_MODEL_UNSUPPORTED"):
                 self.build(bad_spec, model=bad_model)
 
+    def test_acp_conditions_the_prompt_and_preserves_kai0_padding_and_supervision(self):
+        model = self.models.Pi0Config(discrete_state_input=True)
+        spec = {**composite_composition(), "model_transform": "kai0_pad32", "aux_keys": ["is_positive"]}
+        state = np.linspace(-0.9, 0.9, 14, dtype=np.float32)
+        expected_state = np.pad(state, (0, 18), constant_values=-1)
+        for method, padding in (("quantile", -1.0), ("zscore", 0.0)):
+            config = self.build({**spec, "normalization": method}, model=model, stage="offline_rl")
+            for label, advantage in ((1, "positive"), (0, "negative")):
+                with self.subTest(method=method, label=label):
+                    sample = self.sample(spec)
+                    sample.update({"observation.state": state[None], "task": "Fold the cloth",
+                                   "is_positive": np.asarray([label])})
+                    output = config.repack_transforms.inputs[0](sample)
+                    output = config.data_transforms.inputs[0](output)
+                    for transform in config.model_transforms.inputs:
+                        output = transform(output)
+                    call = self.tokenizer_calls[-1]
+                    self.assertEqual(call["prompt"], f"Fold the cloth\nAdvantage: {advantage}")
+                    np.testing.assert_array_equal(call["state"], expected_state)
+                    np.testing.assert_array_equal(output["actions"][:, :14], sample["actions"])
+                    np.testing.assert_array_equal(output["actions"][:, 14:], padding)
+                    self.assertEqual(config.action_loss_mask, (1.0,) * 32)
+                    self.assertNotIn("is_positive", output)
+
+        with self.assertRaisesRegex(ValueError, "ACP.*is_positive"):
+            self.build({**spec, "aux_keys": []}, model=model, stage="offline_rl")
+        with self.assertRaisesRegex(ValueError, "COMPOSITION_MODEL_UNSUPPORTED"):
+            self.build({**spec, "model_transform": "flat_state"}, model=model, stage="offline_rl")
+
     def test_pi0_flattens_and_pads_state_without_silently_truncating(self):
         spec = joint_composition();model = self.models.Pi0Config(pi05=False)
         config = self.build(spec, model=model);sample = self.sample(spec)
@@ -1008,11 +1149,12 @@ class BuilderTests(unittest.TestCase):
         model = self.models.Pi0GripperConfig(gripper_binary_indices=(6, 7))
         self.assertEqual(self.build(spec, model=model).action_loss_mask, (1.0,) * 8 + (0.0,) * 24)
 
-    def test_model_views_must_use_all_declared_canonical_cameras_and_match_depth_semantics(self):
+    def test_model_views_must_use_all_declared_cameras_and_match_depth_semantics(self):
         spec = composition()
-        for image_keys, depth_keys in ((("base_0_rgb",), None), (("camera0_rgb",), None),
+        for image_keys, depth_keys in ((("base_0_rgb",), None), (("left_wrist_0_rgb", "camera.invalid"), None),
                                      (("left_wrist_0_rgb", "left_wrist_0_rgb"), None),
                                      (("left_wrist_0_rgb",), ("left_wrist_0_rgb",)),
+                                     (("left_wrist_0_rgb", "camera_depth"), None),
                                      (None, ("left_wrist_0_rgb",)), ((), ())):
             with self.subTest(images=image_keys, depth=depth_keys), self.assertRaises(ValueError):
                 self.build(spec, model=self.models.Pi0Config(image_keys=image_keys, depth_keys=depth_keys))
@@ -1029,6 +1171,20 @@ class BuilderTests(unittest.TestCase):
         contract = COMPOSED.composition_runtime_contract(factory, model)
         self.assertEqual(contract["image_keys"], ["base_0_rgb", "right_wrist_0_rgb"])
         self.assertEqual(contract["depth_keys"], ["left_wrist_0_rgb"])
+
+    def test_implicit_views_match_the_legacy_model_classifier(self):
+        spec = composition()
+        spec["cameras"][0].update(slot="camera_depth")
+        with self.assertRaisesRegex(ValueError, "显式配置模型 depth_keys"):
+            self.build(spec)
+        explicit_rgb = self.build(spec, model=self.models.Pi0Config(depth_keys=()), sample_only=True)
+        explicit_views = explicit_rgb.data_transforms.inputs[0].model_slots
+        self.assertEqual(explicit_views, ("base_0_rgb", "camera_depth", "left_wrist_0_rgb", "right_wrist_0_rgb"))
+
+        spec["cameras"][0].update(kind="depth")
+        implicit_depth = self.build(spec, sample_only=True)
+        self.assertEqual(implicit_depth.data_transforms.inputs[0].model_slots,
+                         (*COMPOSED.DEFAULT_SLOTS, "camera_depth"))
 
     def test_action_metadata_reader_rejects_symlink_fifo_and_oversized_json(self):
         source = self.repo / "meta/info.json";other = self.repo / "original.json"

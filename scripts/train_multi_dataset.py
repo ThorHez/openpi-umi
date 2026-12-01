@@ -54,6 +54,8 @@ import openpi.training.weight_loaders as _weight_loaders
 import importlib.util
 from pathlib import Path
 
+PLATFORM_CHECKPOINT_RESUME_VERSION = 1
+
 _train_path = Path(__file__).resolve().parent / "train.py"
 _spec = importlib.util.spec_from_file_location("train", _train_path)
 _train_mod = importlib.util.module_from_spec(_spec)
@@ -97,6 +99,15 @@ def main(config: _config.TrainConfig, *, data_loader=None):
 
     from openpi.training.training_normalization import planned_training_normalization, prepare_training_normalization
 
+    resume_checkpoint = getattr(config, "resume_checkpoint", None)
+    resume_source = None
+    if resume_checkpoint is not None:
+        if config.resume or config.overwrite:
+            raise ValueError("RESUME_CHECKPOINT_INVALID: external resume requires a new checkpoint directory")
+        resume_source = _checkpoints.resolve_resume_checkpoint(
+            resume_checkpoint, config.checkpoint_dir, config.num_train_steps,
+        )
+
     if data_loader is not None and planned_training_normalization(config)["mode"] == "auto_shared":
         raise ValueError("SHARED_NORM_INVALID: automatic statistics must be prepared before supplying a data loader")
     config = prepare_training_normalization(config)
@@ -125,16 +136,26 @@ def main(config: _config.TrainConfig, *, data_loader=None):
 
     if data_loader is None:
         data_loader = _create_data_loader(config, data_sharding)
+    if resume_source is not None:
+        _checkpoints.validate_resume_normalization(resume_source, data_loader)
 
     data_iter = iter(data_loader)
     batch = next(data_iter)
     logging.info(f"Initialized data loader:\n{training_utils.array_tree_to_info(batch)}")
 
-    train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
+    train_state, train_state_sharding = init_train_state(
+        config, init_rng, mesh, resume=resuming or resume_source is not None,
+    )
     jax.block_until_ready(train_state)
     logging.info(f"Initialized train state:\n{training_utils.array_tree_to_info(train_state.params)}")
 
-    if resuming:
+    if resume_source is not None:
+        train_state = _checkpoints.restore_state_from_checkpoint(
+            resume_source, train_state, data_loader, sharding=train_state_sharding, target_steps=config.num_train_steps,
+        )
+        jax.block_until_ready(train_state)
+        logging.info("Restored training state from %s. Continuing at step %d.", resume_source, int(train_state.step))
+    elif resuming:
         train_state = _checkpoints.restore_state(checkpoint_manager, train_state, data_loader)
         # Orbax may restore the sharding recorded in the checkpoint. Explicitly
         # move the restored state onto the current mesh so runs can resume with

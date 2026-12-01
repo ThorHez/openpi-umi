@@ -17,6 +17,7 @@ pytest.importorskip("orbax.checkpoint")
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+from openpi.shared.normalize import NormStats
 from openpi.training import checkpoints
 from openpi.training.utils import TrainState
 
@@ -105,3 +106,33 @@ def test_resume_rejects_overlapping_output_and_exhausted_target(tmp_path):
         checkpoints.resolve_resume_checkpoint(str(source), source.parent, target_steps=14)
     with pytest.raises(ValueError, match="target total steps must exceed"):
         checkpoints.resolve_resume_checkpoint(str(source), tmp_path / "new", target_steps=13)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_resume_requires_matching_normalization_assets(tmp_path, shared):
+    source = tmp_path / "previous" / "platform" / "12"
+    first = SimpleNamespace(
+        asset_id="shared" if shared else "dataset_0",
+        norm_stats={"state": NormStats(mean=np.array([1.0]), std=np.array([2.0]))},
+        norm_stats_metadata={"schema_version": 3, "sources": ["one", "two"]} if shared else None,
+        normalization_method="quantile",
+    )
+    second = first if shared else SimpleNamespace(**{**vars(first), "asset_id": "dataset_1"})
+    configs = [first, second]
+    loader = SimpleNamespace(data_configs=lambda: configs)
+    checkpoints._save_norm_assets(source / "assets", configs)
+    before = _manifest(source)
+
+    checkpoints.validate_resume_normalization(source, loader)
+    assert _manifest(source) == before
+
+    changed = SimpleNamespace(**{**vars(first), "normalization_method": "zscore"})
+    configs[:] = [changed, changed] if shared else [changed, second]
+    with pytest.raises(ValueError, match="RESUME_CHECKPOINT_NORM_MISMATCH.*formula"):
+        checkpoints.validate_resume_normalization(source, loader)
+
+    configs[:] = []
+    with pytest.raises(ValueError, match="RESUME_CHECKPOINT_NORM_MISMATCH.*assets differ"):
+        checkpoints.validate_resume_normalization(source, loader)
+
+    assert _manifest(source) == before

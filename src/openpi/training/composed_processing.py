@@ -12,11 +12,13 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import stat
 
 
 SCHEMA_VERSION = 1
-SLOTS = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
+DEFAULT_SLOTS = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
+_SLOT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}")
 STAGE_PROGRESS_AUX_KEY = "stage_progress_gt"
 _RESERVED_STAGE_PROGRESS_KEYS = {
     "index", "episode_index", "frame_index", "task_index", "timestamp", "task", "value_target", "is_positive",
@@ -64,6 +66,17 @@ def _key(value, label):
             or any(char in value for char in "()[]{}'\"`;$")):
         _fail(label + " 必须是数据字段名，不能是路径或代码表达式")
     return value
+
+
+def _slot_name(value):
+    value = _text(value, "模型视觉槽位")
+    if _SLOT_NAME.fullmatch(value) is None:
+        _fail("模型视觉槽位须以英文字母或数字开头，只允许英文字母、数字、下划线和连字符")
+    return value
+
+
+def _ordered_slots(slots):
+    return (*[slot for slot in DEFAULT_SLOTS if slot in slots], *sorted(slots.difference(DEFAULT_SLOTS)))
 
 
 def _enum(value, choices, label):
@@ -193,9 +206,16 @@ def normalize_composition(value, *, norm_stats=False):
     for key in ("state_fields", "action_layout"):
         if sum(field["width"] for field in result[key]) > 512:
             _fail("每时刻状态和动作总宽度分别不能超过 512")
-    arms = {"left"} if result["arm_mode"] == "single" else {"left", "right"}
-    if result["arm_mode"] == "single" and any(field["arm"] == "right" for field in result["state_fields"]):
-        _fail("单臂状态不能包含右臂字段")
+    arms = {"left", "right"}
+    if result["arm_mode"] == "single":
+        arms = {
+            field["arm"]
+            for key in ("state_fields", "action_layout")
+            for field in result[key]
+            if field["arm"] != "shared"
+        }
+        if len(arms) > 1:
+            _fail("单臂配置的状态和动作只能属于同一侧机械臂")
     for key, representation in (("action_layout", result["action_representation"]),):
         fields = result[key]
         if all(field["kind"] == "shared" for field in fields):
@@ -224,8 +244,8 @@ def normalize_composition(value, *, norm_stats=False):
                                      for field in result["action_layout"]):
             _fail("EEF 动作旋转块宽度与声明编码不一致")
     cameras = [] if norm_stats else value["cameras"]
-    if not isinstance(cameras, list) or not (0 if norm_stats else 1) <= len(cameras) <= 3:
-        _fail("组合处理支持 1 到 3 路明确的视觉输入")
+    if not isinstance(cameras, list) or (not norm_stats and not cameras):
+        _fail("组合处理需要至少一路明确的视觉输入")
     result["cameras"] = []
     for camera in cameras:
         camera = _object(camera, {"key", "slot", "kind", "layout", "time_index", "depth_min", "depth_max", "augmentation"},
@@ -233,7 +253,7 @@ def normalize_composition(value, *, norm_stats=False):
         index = camera["time_index"]
         if index is not None:
             index = _integer(index, -64, 63, "显式图像时间索引")
-        clean = {"key": _key(camera["key"], "视觉字段"), "slot": _enum(camera["slot"], set(SLOTS), "模型视觉槽位"),
+        clean = {"key": _key(camera["key"], "视觉字段"), "slot": _slot_name(camera["slot"]),
                  "kind": _enum(camera["kind"], {"rgb", "depth"}, "视觉类型"),
                  "layout": _enum(camera["layout"], {"chw", "hwc"}, "图像布局"), "time_index": index,
                  "depth_min": _number(camera["depth_min"], "深度最小值"),
@@ -361,7 +381,7 @@ class LeRobotComposedRepack:
             except (TypeError, ValueError) as error:
                 raise ValueError("COMPOSITION_DATA_INVALID: 无法读取 LeRobot 解码图像：" + camera.key) from error
             if image.shape != camera.decoded_shape:
-                _fail("LeRobot image/video RGB 解码结果必须是与源元信息一致的 CHW/TCHW 三通道图像：" + camera.key,
+                _fail("LeRobot image/video 解码结果必须是与源元信息一致的 CHW/TCHW 三通道图像：" + camera.key,
                       "COMPOSITION_DATA_INVALID")
             if camera.source_layout == "hwc":
                 result[target] = np.transpose(image, (1, 2, 0) if image.ndim == 3 else (0, 2, 3, 1))
@@ -373,6 +393,8 @@ class ComposedInputs:
     composition: dict
     action_horizon: int
     model_action_dim: int
+    rendered_depth_keys: tuple[str, ...] = ()
+    model_slots: tuple[str, ...] = ()
 
     def __call__(self, data):
         import numpy as np
@@ -415,26 +437,29 @@ class ComposedInputs:
         images, masks = {}, {}
         for index, camera in enumerate(spec["cameras"]):
             image = np.asarray(data["_composition_camera_" + str(index)])
+            is_rgb = camera["kind"] == "rgb"
+            is_pixel_image = is_rgb or camera["key"] in self.rendered_depth_keys
             time_index = camera["time_index"]
             if time_index is not None:
-                allowed_dims = {4} if camera["kind"] == "rgb" else {3, 4}
+                allowed_dims = {4} if is_pixel_image else {3, 4}
                 if image.ndim not in allowed_dims or not -image.shape[0] <= time_index < image.shape[0]:
                     _fail("图像缺少有效的显式时间轴/时间索引：" + camera["key"], "COMPOSITION_DATA_INVALID")
                 image = image[time_index]
-            if camera["kind"] == "rgb":
-                if image.ndim != 3 or image.shape[0 if camera["layout"] == "chw" else -1] != 3:
-                    _fail("RGB 图像形状必须与明确 CHW/HWC 布局一致，历史图像须选择时间索引", "COMPOSITION_DATA_INVALID")
+            axis = 0 if camera["layout"] == "chw" else -1
+            if is_pixel_image:
+                label = "RGB" if is_rgb else "三通道深度图"
+                if image.ndim != 3 or image.shape[axis] != 3:
+                    _fail(label + "形状必须与明确 CHW/HWC 布局一致，历史图像须选择时间索引", "COMPOSITION_DATA_INVALID")
                 if image.dtype == np.uint8:
                     pass
                 elif image.dtype.kind == "f" and np.all(np.isfinite(image)) and np.all((image >= 0) & (image <= 1)):
                     image = (image * 255).astype(np.uint8)
                 else:
-                    _fail("RGB 仅支持 uint8 或有限的 0..1 浮点图像", "COMPOSITION_DATA_INVALID")
-                if camera["layout"] == "chw":
+                    _fail(label + "仅支持 uint8 或有限的 0..1 浮点图像", "COMPOSITION_DATA_INVALID")
+                if axis == 0:
                     image = np.transpose(image, (1, 2, 0))
             else:
                 if image.ndim == 3:
-                    axis = 0 if camera["layout"] == "chw" else -1
                     if image.shape[axis] != 1:
                         _fail("深度图只能有一个显式通道，历史图像须选择时间索引", "COMPOSITION_DATA_INVALID")
                     image = np.squeeze(image, axis=axis)
@@ -448,9 +473,7 @@ class ComposedInputs:
             images[camera["slot"]] = image
             masks[camera["slot"]] = np.True_
         reference = next(iter(images.values()))
-        for slot in SLOTS:
-            if slot not in images:
-                images[slot], masks[slot] = np.zeros_like(reference, dtype=np.uint8), np.False_
+        slots = _ordered_slots({*DEFAULT_SLOTS, *images, *self.model_slots})
         prompt = data["prompt"]
         if isinstance(prompt, np.ndarray) and prompt.shape == ():
             prompt = prompt.item()
@@ -459,8 +482,8 @@ class ComposedInputs:
         if spec["prompt_key"] and not prompt.strip():
             _fail("任务字段必须是非空标量文本", "COMPOSITION_DATA_INVALID")
         result = {"state": np.concatenate(states, axis=-1), "actions": actions,
-                  "image": {slot: images[slot] for slot in SLOTS},
-                  "image_mask": {slot: masks[slot] for slot in SLOTS}, "prompt": prompt}
+                  "image": {slot: images[slot] if slot in images else np.zeros_like(reference) for slot in slots},
+                  "image_mask": {slot: masks.get(slot, np.False_) for slot in slots}, "prompt": prompt}
         for key in spec["aux_keys"]:
             value = np.asarray(data[key])
             if value.size != 1 or value.dtype.kind not in "biuf" or not np.all(np.isfinite(value)):
@@ -520,23 +543,25 @@ def _lerobot_image_layouts(spec, info):
     layouts = []
     for index, camera in enumerate(spec["cameras"]):
         feature = info["features"].get(camera["key"])
-        # Numeric/custom arrays and depth images retain their original contract.
-        # No decoder behavior is inferred from the shape or the camera name.
-        if (camera["kind"] != "rgb" or not isinstance(feature, dict)
-                or not isinstance(feature.get("dtype"), str) or feature["dtype"] not in {"image", "video"}):
+        if not isinstance(feature, dict) or feature.get("dtype") not in ("image", "video"):
             continue
         shape = feature.get("shape")
+        axis = -3 if camera["layout"] == "chw" else -1
+        # A rendered depth stream has the same three-channel decoder output as
+        # RGB. Single-channel depth arrays retain their raw numeric layout.
+        if camera["kind"] == "depth" and (not isinstance(shape, list) or len(shape) not in {3, 4} or shape[axis] != 3):
+            continue
         if (not isinstance(shape, list) or len(shape) not in {3, 4}
                 or any(type(size) is not int or size <= 0 for size in shape)):
-            _fail("LeRobot RGB 源元信息需要明确的三维图像或四维历史图像：" + camera["key"], "COMPOSITION_DATA_INVALID")
+            _fail("LeRobot 源元信息需要明确的三维图像或四维历史图像：" + camera["key"], "COMPOSITION_DATA_INVALID")
         history = len(shape) == 4
         if history != (camera["time_index"] is not None):
             _fail("LeRobot 历史图像需要显式时间索引，单帧图像不能声明时间索引：" + camera["key"], "COMPOSITION_DATA_INVALID")
         if history and not -shape[0] <= camera["time_index"] < shape[0]:
             _fail("图像时间索引越界：" + camera["key"], "COMPOSITION_DATA_INVALID")
         frame = shape[-3:]
-        if frame[0 if camera["layout"] == "chw" else -1] != 3:
-            _fail("RGB 源元信息须明确三通道并与声明 CHW/HWC 布局一致：" + camera["key"], "COMPOSITION_DATA_INVALID")
+        if shape[axis] != 3:
+            _fail("图像源元信息须明确三通道并与声明 CHW/HWC 布局一致：" + camera["key"], "COMPOSITION_DATA_INVALID")
         height, width = frame[1:] if camera["layout"] == "chw" else frame[:2]
         decoded = (shape[0], 3, height, width) if history else (3, height, width)
         layouts.append(_LeRobotImageLayout(index, camera["key"], decoded, camera["layout"]))
@@ -549,25 +574,30 @@ def _action_sequence_keys(repo_id, action_key, horizon, width):
 
 
 def _view_contract(spec, model_config):
-    """Resolve the standard model's selected canonical RGB/depth view slots."""
+    """Resolve the standard model's selected RGB and depth view slots."""
     depth = getattr(model_config, "depth_keys", None)
-    depth = [] if depth is None else depth
     images = getattr(model_config, "image_keys", None)
-    if images is None and isinstance(depth, (tuple, list)):
-        images = [slot for slot in SLOTS if slot not in depth]
     for keys in (images, depth):
-        if (not isinstance(keys, (tuple, list)) or any(key not in SLOTS for key in keys)
+        if keys is None:
+            continue
+        if (not isinstance(keys, (tuple, list)) or any(not isinstance(key, str) or _SLOT_NAME.fullmatch(key) is None for key in keys)
                 or len(set(keys)) != len(keys)):
-            _fail("组合处理的模型 image_keys/depth_keys 必须使用唯一 canonical 视觉槽", "COMPOSITION_MODEL_UNSUPPORTED")
-    if set(images) & set(depth) or not (images or depth):
-        _fail("模型 RGB/深度视图不可交叉或全部为空", "COMPOSITION_MODEL_UNSUPPORTED")
-    selected = set(images) | set(depth)
+            _fail("组合处理的模型 image_keys/depth_keys 必须是有效且唯一的视觉槽位", "COMPOSITION_MODEL_UNSUPPORTED")
     actual = {camera["slot"] for camera in spec["cameras"]}
+    available = sorted({*DEFAULT_SLOTS, *actual, *(images or ()), *(depth or ())})
+    # Mirror the model/collator fallback for legacy recipes with unset lists.
+    if depth is None:
+        depth = [key for key in available if "depth" in key]
+    if images is None:
+        images = [key for key in available if key not in depth]
+    if set(images) & set(depth) or not (images or depth):
+        _fail("模型 RGB/深度视图不可交叉或全部为空；请显式配置 image_keys 和 depth_keys", "COMPOSITION_MODEL_UNSUPPORTED")
+    selected = set(images) | set(depth)
     if not actual <= selected:
         _fail("模型选择的视觉槽必须包含本资产所有实际视图，禁止忽略已声明视觉或产生全空视图", "COMPOSITION_MODEL_UNSUPPORTED")
     for camera in spec["cameras"]:
         if (camera["kind"] == "depth") != (camera["slot"] in depth):
-            _fail("视觉种类与模型 depth_keys 不一致；请配置模型 depth_keys，或使用匹配的标准 RGB 配方", "COMPOSITION_MODEL_UNSUPPORTED")
+            _fail("视觉种类与模型 depth_keys 不一致；请显式配置模型 depth_keys", "COMPOSITION_MODEL_UNSUPPORTED")
     return {"image_keys": list(images), "depth_keys": list(depth)}
 
 
@@ -619,9 +649,13 @@ def composition_runtime_contract(factory, model_config, *, norm_stats=False):
         _fail("Pi0 展平后状态宽度超过模型 action_dim，禁止静默截断", "COMPOSITION_MODEL_UNSUPPORTED")
     if not isinstance(stage, str) or stage not in {"sft", "value", "stage_progress", "stage_annotation", "offline_rl", "uot"}:
         _fail("组合处理不支持此训练阶段", "COMPOSITION_STAGE_UNSUPPORTED")
+    padded_acp = (stage == "offline_rl" and state_layout == "kai0_pad32"
+                  and type(model_config) is pi0_config.Pi0Config)
     if not norm_stats and state_layout != "standard" and (
-            not pi05 or stage != "sft" or not getattr(model_config, "discrete_state_input", False)):
-        _fail("一维状态 token 格式需要启用离散状态的 Pi0.5 SFT", "COMPOSITION_MODEL_UNSUPPORTED")
+            not pi05 or (stage != "sft" and not padded_acp)
+            or not getattr(model_config, "discrete_state_input", False)):
+        _fail("一维状态 token 格式需要启用离散状态的 Pi0.5 SFT，或使用补齐到 32 维的标准 Pi0.5 ACP",
+              "COMPOSITION_MODEL_UNSUPPORTED")
     if not norm_stats and state_layout == "kai0_pad32" and (
             type(model_config) not in {pi0_config.Pi0Config, pi0_config.Pi0RTCConfig}
             or state_dim != 14 or spec["state_history"] != 1 or action_dim != 32):
@@ -670,7 +704,12 @@ def compose_data_config(factory, assets_dirs, model_config, *, include_model_tra
     metadata, metadata_sha256 = _read_lerobot_metadata(factory.repo_id)
     if metadata_sha256 != contract["action_metadata_sha256"]:
         _fail("创建组合处理时 LeRobot 元信息已改变，请重新预检", "COMPOSITION_DATA_INVALID")
-    repack = LeRobotComposedRepack(spec, _lerobot_image_layouts(spec, metadata))
+    image_layouts = _lerobot_image_layouts(spec, metadata)
+    repack = LeRobotComposedRepack(spec, image_layouts)
+    rendered_depth_keys = tuple(layout.key for layout in image_layouts
+                                if spec["cameras"][layout.index]["kind"] == "depth")
+    inputs = ComposedInputs(spec, horizon, action_dim, rendered_depth_keys=rendered_depth_keys,
+                            model_slots=(*contract["image_keys"], *contract["depth_keys"]))
     sequence_keys = tuple(contract["action_sequence_keys"])
     model_inputs = []
     if include_model_transforms:
@@ -698,7 +737,7 @@ def compose_data_config(factory, assets_dirs, model_config, *, include_model_tra
             model_inputs.extend([transforms.FlattenState(), transforms.PadStatesAndActions(action_dim)])
         model_inputs.append(transforms.KeepModelKeys(extra_keys=frozenset(spec["aux_keys"])))
     return dataclasses.replace(base, repack_transforms=transforms.Group(inputs=[repack]),
-        data_transforms=transforms.Group(inputs=[ComposedInputs(spec, horizon, action_dim)], outputs=[]),
+        data_transforms=transforms.Group(inputs=[inputs], outputs=[]),
         model_transforms=transforms.Group(inputs=model_inputs), normalize_masks=normalization_masks(spec),
         use_quantile_norm=spec["normalization"] == "quantile", action_sequence_keys=sequence_keys,
         action_loss_mask=tuple(contract["action_loss_mask"]), prompt_from_task=spec["prompt_key"] == "task")
