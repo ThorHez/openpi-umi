@@ -101,6 +101,109 @@ class AlohaOutputs(transforms.DataTransformFn):
         return {"actions": _encode_actions(actions, adapt_to_pi=self.adapt_to_pi)}
 
 
+EEF_ACTION_DIM = 16
+
+
+def _as_eef_sequence(pose, gripper):
+    """Return pose (..., 7) and gripper (..., 1) with a shared leading shape."""
+    pose = np.asarray(pose, dtype=np.float32)
+    gripper = np.asarray(gripper, dtype=np.float32)
+    if pose.shape[-1] != 7:
+        raise ValueError(f"EEF pose must be xyz+wxyz, got shape {pose.shape}")
+    gripper = np.reshape(gripper, pose.shape[:-1] + (1,))
+    return pose, gripper
+
+
+def _pack_eef_frame(left_pose, left_gripper, right_pose, right_gripper) -> np.ndarray:
+    return np.concatenate(
+        [
+            np.asarray(left_pose, dtype=np.float32).reshape(7),
+            np.asarray(left_gripper, dtype=np.float32).reshape(1),
+            np.asarray(right_pose, dtype=np.float32).reshape(7),
+            np.asarray(right_gripper, dtype=np.float32).reshape(1),
+        ]
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class AlohaEefInputs(transforms.DataTransformFn):
+    """Absolute dual-arm EEF inputs. No joint remapping and no delta.
+
+    Training windows are ``[t, t+horizon]`` inclusive. Frame 0 is the current
+    state and frames 1: are the absolute action chunk, matching the joint
+    dataset where ``action[t] == state[t+1]``. A rank-1 pose is the current
+    observation only and produces no actions.
+
+    Layout, 16 dims: left xyz+wxyz, left gripper, right xyz+wxyz, right gripper.
+    """
+
+    EXPECTED_CAMERAS: ClassVar[tuple[str, ...]] = AlohaInputs.EXPECTED_CAMERAS
+
+    def __call__(self, data: dict) -> dict:
+        in_images = data["images"]
+        if set(in_images) - set(self.EXPECTED_CAMERAS):
+            raise ValueError(f"Expected images to contain {self.EXPECTED_CAMERAS}, got {tuple(in_images)}")
+
+        def convert_image(img):
+            img = np.asarray(img)
+            if np.issubdtype(img.dtype, np.floating):
+                img = (255 * img).astype(np.uint8)
+            return einops.rearrange(img, "c h w -> h w c")
+
+        base_image = convert_image(in_images["cam_high"])
+        images = {"base_0_rgb": base_image}
+        image_masks = {"base_0_rgb": np.True_}
+        for dest, source in {
+            "left_wrist_0_rgb": "cam_left_wrist",
+            "right_wrist_0_rgb": "cam_right_wrist",
+        }.items():
+            if source in in_images:
+                images[dest] = convert_image(in_images[source])
+                image_masks[dest] = np.True_
+            else:
+                images[dest] = np.zeros_like(base_image)
+                image_masks[dest] = np.False_
+
+        left_pose, left_gripper = _as_eef_sequence(data["left_eef_pose"], data["left_gripper"])
+        right_pose, right_gripper = _as_eef_sequence(data["right_eef_pose"], data["right_gripper"])
+        if left_pose.shape[:-1] != right_pose.shape[:-1]:
+            raise ValueError(
+                f"Left/right EEF windows differ: {left_pose.shape} vs {right_pose.shape}"
+            )
+
+        inputs = {
+            "image": images,
+            "image_mask": image_masks,
+        }
+        if left_pose.ndim == 1:
+            inputs["state"] = _pack_eef_frame(left_pose, left_gripper, right_pose, right_gripper)
+        elif left_pose.ndim == 2:
+            if left_pose.shape[0] < 2:
+                raise ValueError(f"EEF window must include the current frame and one future frame, got {left_pose.shape}")
+            inputs["state"] = _pack_eef_frame(left_pose[0], left_gripper[0], right_pose[0], right_gripper[0])
+            inputs["actions"] = np.stack(
+                [
+                    _pack_eef_frame(left_pose[t], left_gripper[t], right_pose[t], right_gripper[t])
+                    for t in range(1, left_pose.shape[0])
+                ]
+            )
+        else:
+            raise ValueError(f"EEF pose must be (7,) or (T, 7), got {left_pose.shape}")
+
+        if "prompt" in data:
+            inputs["prompt"] = data["prompt"]
+        return inputs
+
+
+@dataclasses.dataclass(frozen=True)
+class AlohaEefOutputs(transforms.DataTransformFn):
+    """Return the absolute 16-dim EEF action. Padding dims are discarded."""
+
+    def __call__(self, data: dict) -> dict:
+        actions = np.asarray(data["actions"][:, :EEF_ACTION_DIM])
+        return {"actions": actions}
+
+
 def _joint_flip_mask() -> np.ndarray:
     """Used to convert between aloha and pi joint angles."""
     return np.array([1, -1, -1, 1, 1, 1, 1, 1, -1, -1, 1, 1, 1, 1])

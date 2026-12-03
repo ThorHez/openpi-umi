@@ -138,11 +138,17 @@ def create_torch_dataset(
         return FakeDataset(model_config, num_samples=1024)
 
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
-    print(f"action_sequence_keys: {data_config.action_sequence_keys}")
+    sequence_start = data_config.action_sequence_start
+    sequence_length = action_horizon if data_config.action_sequence_length is None else data_config.action_sequence_length
+    print(
+        f"action_sequence_keys: {data_config.action_sequence_keys} "
+        f"frames=[{sequence_start}, {sequence_start + sequence_length})"
+    )
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,
         delta_timestamps={
-            key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
+            key: [t / dataset_meta.fps for t in range(sequence_start, sequence_start + sequence_length)]
+            for key in data_config.action_sequence_keys
         },
     )
 

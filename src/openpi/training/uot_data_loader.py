@@ -17,12 +17,13 @@ import zlib
 
 import jax
 import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
-import numpy as np
 import torch
 
 import openpi.models.model as _model
 import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
+from openpi.training.dtw_features import arm_features_from_manifest
+from openpi.training.dtw_features import build_state_labels
 from openpi.training.multi_data_loader import MultiDataLoaderImpl
 from openpi.training.multi_data_loader import create_multi_data_loader
 
@@ -37,72 +38,6 @@ def _read_json(path: Path):
         return json.load(file)
 
 
-def _current_frame(column: np.ndarray, *, expected_dim: int, key: str) -> np.ndarray:
-    column = np.asarray(column, dtype=np.float32)
-    if column.ndim >= 3:
-        column = column[:, -1]
-    column = column.reshape(len(column), -1)
-    if column.shape[-1] != expected_dim:
-        raise ValueError(f"{key} must end in {expected_dim} values, got {column.shape}")
-    return column
-
-
-def _normalize(vector: np.ndarray, eps: float = 1e-8) -> np.ndarray:
-    return vector / np.maximum(np.linalg.norm(vector, axis=-1, keepdims=True), eps)
-
-
-def _rot6d_to_matrix(rotation_6d: np.ndarray) -> np.ndarray:
-    first = _normalize(rotation_6d[..., :3])
-    second = rotation_6d[..., 3:]
-    second = _normalize(second - np.sum(first * second, axis=-1, keepdims=True) * first)
-    third = np.cross(first, second, axis=-1)
-    return np.stack((first, second, third), axis=-2)
-
-
-def _build_state_labels(raw_dataset, state_keys: dict[str, list[str]]) -> dict[str, np.ndarray]:
-    """Build current-frame SE(3)+gripper labels, rebased to each episode's first frame."""
-    episode_indices = np.asarray(raw_dataset.hf_dataset["episode_index"]).reshape(-1)
-    frame_indices = np.asarray(raw_dataset.hf_dataset["frame_index"]).reshape(-1)
-    positions = [
-        _current_frame(np.asarray(raw_dataset.hf_dataset[key]), expected_dim=3, key=key)
-        for key in state_keys["translation"]
-    ]
-    rotations = [
-        _current_frame(np.asarray(raw_dataset.hf_dataset[key]), expected_dim=6, key=key)
-        for key in state_keys["rotation"]
-    ]
-    grippers = [
-        _current_frame(np.asarray(raw_dataset.hf_dataset[key]), expected_dim=1, key=key)
-        for key in state_keys["gripper"]
-    ]
-    labels = {
-        "translation": np.empty((len(episode_indices), 3 * len(positions)), dtype=np.float32),
-        "rotation": np.empty((len(episode_indices), 9 * len(rotations)), dtype=np.float32),
-        "gripper": np.empty((len(episode_indices), len(grippers)), dtype=np.float32),
-    }
-    for episode_id in np.unique(episode_indices):
-        indices = np.flatnonzero(episode_indices == episode_id)
-        indices = indices[np.argsort(frame_indices[indices])]
-        translation_parts = []
-        rotation_parts = []
-        gripper_parts = []
-        for position, rotation, gripper in zip(positions, rotations, grippers, strict=True):
-            episode_position = position[indices]
-            episode_rotation = _rot6d_to_matrix(rotation[indices])
-            initial_rotation_inverse = episode_rotation[0].T
-            relative_rotation = np.einsum("ij,tjk->tik", initial_rotation_inverse, episode_rotation)
-            relative_translation = np.einsum(
-                "ij,tj->ti", initial_rotation_inverse, episode_position - episode_position[0]
-            )
-            translation_parts.append(relative_translation)
-            rotation_parts.append(relative_rotation.reshape(len(indices), 9))
-            gripper_parts.append(gripper[indices])
-        labels["translation"][indices] = np.concatenate(translation_parts, axis=-1)
-        labels["rotation"][indices] = np.concatenate(rotation_parts, axis=-1)
-        labels["gripper"][indices] = np.concatenate(gripper_parts, axis=-1)
-    return labels
-
-
 class DTWPairedDataset(torch.utils.data.Dataset):
     """从无向 DTW 分片读取成对帧，保持旧训练接口的 source/target 返回形式。"""
 
@@ -113,8 +48,9 @@ class DTWPairedDataset(torch.utils.data.Dataset):
         pair_info_dir: str,
         *,
         distance_cutoff: float,
-        distance_sharpness: float,
+        distance_sharpness: float | None,
         temporal_window: int,
+        include_labels: bool = True,
     ):
         self._pair_info_dir = Path(pair_info_dir)
         self._manifest = _read_json(self._pair_info_dir / "manifest.json")
@@ -122,10 +58,13 @@ class DTWPairedDataset(torch.utils.data.Dataset):
             raise ValueError("Unsupported DTW manifest schema; regenerate it with precompute_dtw_pairs.py")
         if self._manifest.get("pairing") != "undirected_dataset_pairs":
             raise ValueError("DTW manifest does not describe undirected dataset-pair shards")
+        if self._manifest.get("state_definition") != "current_frame_absolute_se3_absolute_gripper":
+            raise ValueError("DTW manifest uses the legacy episode-rebased state; regenerate absolute-pose pairs")
         self._datasets = datasets
         self._distance_cutoff = distance_cutoff
         self._distance_sharpness = distance_sharpness
         self._temporal_window = temporal_window
+        self._include_labels = include_labels
         self._shard_specs = self._manifest["shards"]
         self._connections: OrderedDict[int, sqlite3.Connection] = OrderedDict()
         self._max_open_shards = 8
@@ -146,16 +85,16 @@ class DTWPairedDataset(torch.utils.data.Dataset):
                 )
             self._dataset_metadata[config_index] = dataset_metadata
 
-        # 标签与离线 DTW 使用完全相同的当前帧 SE(3)+绝对夹爪定义，并放进共享内存。
-        state_keys = self._manifest["state_keys"]
         self._labels = {}
-        for dataset_index in self._dataset_metadata:
-            data_config = data_configs[dataset_index]
-            raw_dataset = lerobot_dataset.LeRobotDataset(data_config.repo_id)
-            labels = _build_state_labels(raw_dataset, state_keys)
-            self._labels[dataset_index] = {
-                name: torch.from_numpy(values).share_memory_() for name, values in labels.items()
-            }
+        if include_labels:
+            arm_features = arm_features_from_manifest(self._manifest)
+            for dataset_index in self._dataset_metadata:
+                data_config = data_configs[dataset_index]
+                raw_dataset = lerobot_dataset.LeRobotDataset(data_config.repo_id)
+                labels = build_state_labels(raw_dataset, arm_features)
+                self._labels[dataset_index] = {
+                    name: torch.from_numpy(values).share_memory_() for name, values in labels.items()
+                }
 
         # 只把轻量的 episode-pair 索引放入内存；双向时间映射在 __getitem__ 中从 SQLite 分片随机读取。
         self._candidates_by_episode: dict[tuple[int, int], list[tuple[int, int, bool, float]]] = {}
@@ -179,6 +118,8 @@ class DTWPairedDataset(torch.utils.data.Dataset):
                     "FROM pairs"
                 )
                 for pair_index, left_episode, right_episode, distance in rows:
+                    if self._distance_sharpness is None and distance > self._distance_cutoff:
+                        continue
                     left_key = (shard_spec["left_dataset_index"], left_episode)
                     right_key = (shard_spec["right_dataset_index"], right_episode)
                     self._candidates_by_episode.setdefault(left_key, []).append(
@@ -247,11 +188,15 @@ class DTWPairedDataset(torch.utils.data.Dataset):
         anchor_dataset_index, anchor_episode_index, anchor_t = self._flat_anchor_frames[index]
         anchor_episode = self._dataset_metadata[anchor_dataset_index]["episodes"][anchor_episode_index]
         candidates = self._candidates_by_episode[(anchor_dataset_index, anchor_episode_index)]
-        distances = torch.tensor([candidate[3] for candidate in candidates], dtype=torch.float64)
-        weights = torch.sigmoid(self._distance_sharpness * (self._distance_cutoff - distances))
-        if float(weights.sum()) <= 0:
-            weights = torch.ones_like(weights)
-        candidate = candidates[int(torch.multinomial(weights, 1).item())]
+        if self._distance_sharpness is None:
+            candidate_index = int(torch.randint(len(candidates), (1,)).item())
+        else:
+            distances = torch.tensor([candidate[3] for candidate in candidates], dtype=torch.float64)
+            weights = torch.sigmoid(self._distance_sharpness * (self._distance_cutoff - distances))
+            if float(weights.sum()) <= 0:
+                weights = torch.ones_like(weights)
+            candidate_index = int(torch.multinomial(weights, 1).item())
+        candidate = candidates[candidate_index]
         shard_index, pair_index, anchor_is_left, _ = candidate
         shard_spec = self._shard_specs[shard_index]
         left_episode_index, right_episode_index, left_to_right, right_to_left = self._load_pair(shard_index, pair_index)
@@ -272,18 +217,20 @@ class DTWPairedDataset(torch.utils.data.Dataset):
         # 为兼容现有 train_uot.py，对齐伙伴命名为 source，当前展平帧命名为 target。
         source_sample = self._datasets[partner_dataset_index][partner_episode["indices"][partner_t]]
         target_sample = self._datasets[anchor_dataset_index][anchor_episode["indices"][anchor_t]]
-        return {
+        sample = {
             "source": source_sample,
             "target": target_sample,
-            "source_label": {
+        }
+        if self._include_labels:
+            sample["source_label"] = {
                 name: values[partner_episode["indices"][partner_t]]
                 for name, values in self._labels[partner_dataset_index].items()
-            },
-            "target_label": {
+            }
+            sample["target_label"] = {
                 name: values[anchor_episode["indices"][anchor_t]]
                 for name, values in self._labels[anchor_dataset_index].items()
-            },
-        }
+            }
+        return sample
 
 
 class OTDataLoader:

@@ -59,7 +59,50 @@ def initialize_checkpoint_dir(
         logging.info("Checkpoint directory exists, but does not contain any checkpoints. Aborting resume.")
         resuming = False
 
-    return mngr, resuming
+    return _TrainStatePruningCheckpointManager(mngr, checkpoint_dir), resuming
+
+
+class _TrainStatePruningCheckpointManager:
+    """Checkpoint manager that keeps train_state only on the newest step."""
+
+    def __init__(self, manager: ocp.CheckpointManager, checkpoint_dir: epath.Path):
+        self._manager = manager
+        self.directory = checkpoint_dir
+
+    def __getattr__(self, name: str):
+        return getattr(self._manager, name)
+
+    def wait_until_finished(self) -> None:
+        self._manager.wait_until_finished()
+        prune_old_train_states(self.directory)
+
+
+def prune_old_train_states(checkpoint_dir: epath.Path | str) -> None:
+    """Delete train_state from every checkpoint except the newest step.
+
+    Params and assets are left in place, so earlier steps can still be evaluated.
+    Resume continues to work from the latest step. Process 0 performs the delete
+    because the checkpoint directory is on a shared filesystem.
+    """
+    if jax.process_index() != 0:
+        return
+    checkpoint_dir = epath.Path(checkpoint_dir)
+    if not checkpoint_dir.exists():
+        return
+    steps: list[int] = []
+    for child in checkpoint_dir.iterdir():
+        if child.is_dir() and child.name.isdigit():
+            steps.append(int(child.name))
+    if len(steps) <= 1:
+        return
+    latest = max(steps)
+    for step in steps:
+        if step == latest:
+            continue
+        train_state_dir = checkpoint_dir / str(step) / "train_state"
+        if train_state_dir.exists():
+            logging.info("Deleting train_state for intermediate checkpoint step %s", step)
+            train_state_dir.rmtree()
 
 
 def save_state(
@@ -68,6 +111,10 @@ def save_state(
     data_loader: _data_loader.DataLoader,
     step: int,
 ):
+    # Finish the previous save before dropping older train_state directories.
+    # The newest complete step is kept so a failed write can still be resumed.
+    checkpoint_manager.wait_until_finished()
+
     def save_assets(directory: epath.Path):
         # Multi-dataset loader exposes data_configs(); save norm_stats for each dataset.
         if hasattr(data_loader, "data_configs"):

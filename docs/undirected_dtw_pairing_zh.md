@@ -33,13 +33,26 @@ dataset 1 ↔ dataset 2
 
 ## 2. 离线配对使用的轨迹
 
-DTW 不使用数据集中的 32 步 `actions` 序列。它按 episode 读取每行的当前机器人状态：
+DTW 读取每条 episode 的当前帧状态。默认使用末端 XYZ、旋转和夹爪三个特征块。
+四元数（wxyz）和 6D 旋转都会转换为旋转矩阵。候选筛选和 DTW 使用同一组特征。
+DTW 对每个所选块计算按维度归一化的平方 L2 距离，再对所选块取平均。
 
-- 左右臂末端平移；
-- 左右臂 6D rotation，转换为旋转矩阵；
-- 左右夹爪绝对开度。
+在 `src/openpi/training/config.py` 对应训练配置的 `psa=PSAConfig(...)` 或 `uot=UOTConfig(...)` 中设置 `dtw_feature_blocks`。
+可选块为 `translation`、`rotation`、`gripper`，可选任意非空组合。
+例如，`dtw_feature_blocks=("translation",)` 只用各臂末端 XYZ。
+`dtw_arm_features` 定义每只手的列和切片，旧配置可使用 `dtw_xyz_keys` 等独立列参数。
+这个开关只控制离线配对。UOT 训练的标签代价仍使用三个块。
 
-位姿会重新相对于 episode 第一帧定义。DTW 点代价是 translation、rotation 和 gripper 三个块的按维度归一化平方 L2 距离均值。
+RoboTwin PSA 配置按配对特征分开。原配置使用 XYZ、四元数和夹爪，XYZ 配置使用独立的 `*_xyz` 配对目录。
+
+| 数据集 | XYZ、四元数和夹爪 | 仅 XYZ |
+| --- | --- | --- |
+| Stamp Seal | `pi05_robotwin_stamp_seal_psa` | `pi05_robotwin_stamp_seal_psa_xyz` |
+| Demo Randomized | `pi05_robotwin_stamp_seal_demo_randomized_psa` | `pi05_robotwin_stamp_seal_demo_randomized_psa_xyz` |
+
+```bash
+.venv/bin/python scripts/precompute_dtw_pairs.py --config-name pi05_robotwin_stamp_seal_psa_xyz
+```
 
 ## 3. 配对产物
 

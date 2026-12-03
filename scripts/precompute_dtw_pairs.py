@@ -1,9 +1,8 @@
-"""为论文 Ours/UOT 离线生成跨场景 DTW 轨迹配对。
+"""离线生成跨数据集或数据集内的无向 DTW 轨迹配对。
 
-每只手使用当前帧的相对起始 SE(3) 位姿和绝对夹爪状态。即使数据列已经标记为
-``wrt_start``，这里仍会以当前 episode 的第一帧再次执行 ``T_0^-1 T_t``，从而保证
-不同数据集的相对位姿定义一致。DTW 的 translation、rotation 和 gripper 三块采用
-等权的、按块维度归一的平方 L2 距离。
+每只手可使用当前帧的 EEF position、rotation 和 gripper。Rotation6D 与
+wxyz quaternion 都先转换为旋转矩阵。DTW 对选中的状态块计算等权、按块维度归一
+的平方 L2 距离。
 """
 
 # ruff: noqa: RUF001, RUF002, RUF003
@@ -12,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterator
+import dataclasses
 import gzip
 import json
 from pathlib import Path
@@ -23,115 +23,44 @@ import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
 from numba import njit
 import numpy as np
 
-
-def _as_numpy_column(dataset, key: str) -> np.ndarray:
-    """优先从 Hugging Face 表直接取列，避免为 DTW 解码所有视频。"""
-    if not hasattr(dataset, "hf_dataset"):
-        raise AttributeError("LeRobotDataset has no hf_dataset attribute")
-    return np.asarray(dataset.hf_dataset[key])
-
-
-def _current_frame(column: np.ndarray, *, expected_dim: int, key: str) -> np.ndarray:
-    """Return only the current (last) state from an optional observation history."""
-    column = np.asarray(column, dtype=np.float32)
-    if column.ndim >= 3:
-        column = column[:, -1]
-    column = column.reshape(len(column), -1)
-    if column.shape[-1] != expected_dim:
-        raise ValueError(f"{key} must end in {expected_dim} values, got {column.shape}")
-    return column
-
-
-def _normalize(vector: np.ndarray, eps: float = 1e-8) -> np.ndarray:
-    return vector / np.maximum(np.linalg.norm(vector, axis=-1, keepdims=True), eps)
-
-
-def _rot6d_to_matrix(rotation_6d: np.ndarray) -> np.ndarray:
-    """Convert the repository's two-row 6D rotation representation to SO(3)."""
-    first = _normalize(rotation_6d[..., :3])
-    second = rotation_6d[..., 3:]
-    second = _normalize(second - np.sum(first * second, axis=-1, keepdims=True) * first)
-    third = np.cross(first, second, axis=-1)
-    return np.stack((first, second, third), axis=-2)
-
-
-def _episode_relative_state(
-    positions: list[np.ndarray],
-    rotations: list[np.ndarray],
-    grippers: list[np.ndarray],
-    indices: np.ndarray,
-) -> dict[str, np.ndarray]:
-    """Build current-frame state and strictly rebase every arm to episode frame zero."""
-    translation_parts = []
-    rotation_parts = []
-    gripper_parts = []
-    for position, rotation, gripper in zip(positions, rotations, grippers, strict=True):
-        episode_position = position[indices]
-        episode_rotation = _rot6d_to_matrix(rotation[indices])
-        initial_rotation_inverse = episode_rotation[0].T
-        relative_rotation = np.einsum("ij,tjk->tik", initial_rotation_inverse, episode_rotation)
-        relative_translation = np.einsum("ij,tj->ti", initial_rotation_inverse, episode_position - episode_position[0])
-        translation_parts.append(relative_translation)
-        rotation_parts.append(relative_rotation.reshape(len(indices), 9))
-        gripper_parts.append(gripper[indices])
-    return {
-        "translation": np.concatenate(translation_parts, axis=-1).astype(np.float32),
-        "rotation": np.concatenate(rotation_parts, axis=-1).astype(np.float32),
-        "gripper": np.concatenate(gripper_parts, axis=-1).astype(np.float32),
-    }
+from openpi.training.dtw_features import DEFAULT_DTW_FEATURE_BLOCKS
+from openpi.training.dtw_features import DTWFeatureBlock
+from openpi.training.dtw_features import extract_episodes as _extract_dataset_episodes
+from openpi.training.dtw_features import legacy_arm_features
+from openpi.training.dtw_features import validate_dtw_feature_blocks
 
 
 def _extract_episodes(
     repo_id: str,
-    xyz_keys: list[str],
-    rotation_keys: list[str],
-    gripper_keys: list[str],
+    arm_features: list[dict[str, Any]],
+    feature_blocks: tuple[DTWFeatureBlock, ...],
 ) -> list[dict[str, Any]]:
     dataset = lerobot_dataset.LeRobotDataset(repo_id)
-    episode_indices = _as_numpy_column(dataset, "episode_index").reshape(-1)
-    frame_indices = _as_numpy_column(dataset, "frame_index").reshape(-1)
-    position_columns = [_current_frame(_as_numpy_column(dataset, key), expected_dim=3, key=key) for key in xyz_keys]
-    rotation_columns = [
-        _current_frame(_as_numpy_column(dataset, key), expected_dim=6, key=key) for key in rotation_keys
-    ]
-    gripper_columns = [_current_frame(_as_numpy_column(dataset, key), expected_dim=1, key=key) for key in gripper_keys]
-
-    episodes = []
-    for episode_id in np.unique(episode_indices):
-        global_indices = np.flatnonzero(episode_indices == episode_id)
-        order = np.argsort(frame_indices[global_indices])
-        global_indices = global_indices[order]
-        state = _episode_relative_state(position_columns, rotation_columns, gripper_columns, global_indices)
-        episodes.append(
-            {
-                "episode_index": int(episode_id),
-                "indices": global_indices.astype(int).tolist(),
-                "dtw_state": {name: values.tolist() for name, values in state.items()},
-            }
-        )
+    episodes = _extract_dataset_episodes(dataset, arm_features, feature_blocks)
+    for episode in episodes:
+        episode["dtw_state"] = {name: values.tolist() for name, values in episode["dtw_state"].items()}
     return episodes
 
 
 @njit(cache=False)
 def _dtw_core(
-    source_translation: np.ndarray,
-    source_rotation: np.ndarray,
-    source_gripper: np.ndarray,
-    target_translation: np.ndarray,
-    target_rotation: np.ndarray,
-    target_gripper: np.ndarray,
+    source_blocks: tuple[np.ndarray, ...],
+    target_blocks: tuple[np.ndarray, ...],
 ):
     """DTW with equally weighted dimension-normalized squared-L2 state blocks."""
-    ns, nt = len(source_translation), len(target_translation)
+    ns, nt = len(source_blocks[0]), len(target_blocks[0])
+    block_count = len(source_blocks)
     accumulated = np.full((ns + 1, nt + 1), np.inf, dtype=np.float64)
     accumulated[0, 0] = 0.0
     predecessor = np.zeros((ns + 1, nt + 1), dtype=np.int8)
     for source_t in range(1, ns + 1):
         for target_t in range(1, nt + 1):
-            translation_distance = np.mean((source_translation[source_t - 1] - target_translation[target_t - 1]) ** 2)
-            rotation_distance = np.mean((source_rotation[source_t - 1] - target_rotation[target_t - 1]) ** 2)
-            gripper_distance = np.mean((source_gripper[source_t - 1] - target_gripper[target_t - 1]) ** 2)
-            squared_distance = (translation_distance + rotation_distance + gripper_distance) / 3.0
+            block_distance_sum = np.float32(0.0)
+            for block_index in range(block_count):
+                source_block = source_blocks[block_index]
+                target_block = target_blocks[block_index]
+                block_distance_sum += np.mean((source_block[source_t - 1] - target_block[target_t - 1]) ** 2)
+            squared_distance = block_distance_sum / float(block_count)
             diagonal = accumulated[source_t - 1, target_t - 1]
             vertical = accumulated[source_t - 1, target_t]
             horizontal = accumulated[source_t, target_t - 1]
@@ -184,16 +113,11 @@ def _path_mapping(
 
 def _dtw(left: dict[str, np.ndarray], right: dict[str, np.ndarray]) -> tuple[float, list[list[int]], list[list[int]]]:
     """Return one undirected DTW result with mappings available in both directions."""
-    distance, path_left, path_right = _dtw_core(
-        left["translation"],
-        left["rotation"],
-        left["gripper"],
-        right["translation"],
-        right["rotation"],
-        right["gripper"],
-    )
-    left_length = len(left["translation"])
-    right_length = len(right["translation"])
+    left_blocks = tuple(left.values())
+    right_blocks = tuple(right[name] for name in left)
+    distance, path_left, path_right = _dtw_core(left_blocks, right_blocks)
+    left_length = len(left_blocks[0])
+    right_length = len(right_blocks[0])
     return (
         float(distance),
         _path_mapping(
@@ -213,14 +137,13 @@ def _dtw(left: dict[str, np.ndarray], right: dict[str, np.ndarray]) -> tuple[flo
 
 def _trajectory_descriptor(state: dict[str, np.ndarray], points: int = 16) -> np.ndarray:
     """仅用于超大轨迹库的候选预筛；不参与最终 DTW 距离或 UOT 损失。"""
-    length = len(state["translation"])
+    length = len(next(iter(state.values())))
     sample_times = np.linspace(0, length - 1, points)
     left = np.floor(sample_times).astype(int)
     right = np.minimum(left + 1, length - 1)
     ratio = (sample_times - left)[:, None]
     descriptor_parts = []
-    for name in ("translation", "rotation", "gripper"):
-        values = state[name]
+    for values in state.values():
         interpolated = (1.0 - ratio) * values[left] + ratio * values[right]
         descriptor_parts.append(interpolated.reshape(-1) / np.sqrt(values.shape[-1]))
     return np.concatenate(descriptor_parts)
@@ -250,15 +173,30 @@ def _pairing_parameters_from_config(config_name: str) -> dict[str, Any]:
         raise ValueError(f"Config {config_name!r} has invalid pair dataset indices: {invalid_indices}")
     if len(set(dataset_indices)) != len(dataset_indices):
         raise ValueError(f"Config {config_name!r} has duplicate pair dataset indices")
-    if len(dataset_indices) < 2:
-        raise ValueError(f"Config {config_name!r} needs at least two datasets for undirected DTW pairing")
+    pairing_scope = pairing_config.pairing_scope
+    if pairing_scope == "cross_dataset" and len(dataset_indices) < 2:
+        raise ValueError(f"Config {config_name!r} needs at least two datasets for cross-dataset DTW pairing")
+    if not dataset_indices:
+        raise ValueError(f"Config {config_name!r} selects no datasets for DTW pairing")
+
+    configured_features = pairing_config.dtw_arm_features
+    arm_features = (
+        [dataclasses.asdict(feature) for feature in configured_features]
+        if configured_features is not None
+        else legacy_arm_features(
+            pairing_config.dtw_xyz_keys,
+            pairing_config.dtw_rotation_keys,
+            pairing_config.dtw_gripper_keys,
+        )
+    )
 
     return {
         "datasets": [(index, datasets[index].repo_id) for index in dataset_indices],
         "output_dir": pairing_config.pair_info_dir,
-        "xyz_keys": list(pairing_config.dtw_xyz_keys),
-        "rotation_keys": list(pairing_config.dtw_rotation_keys),
-        "gripper_keys": list(pairing_config.dtw_gripper_keys),
+        "pairing_mode": getattr(pairing_config, "pairing_mode", "episode"),
+        "pairing_scope": pairing_scope,
+        "arm_features": arm_features,
+        "feature_blocks": pairing_config.dtw_feature_blocks,
         "top_k": pairing_config.dtw_top_k,
         "candidate_pool": pairing_config.dtw_candidate_pool,
     }
@@ -290,17 +228,27 @@ def _iter_dataset_pair(
     candidate_pool: int,
 ) -> Iterator[dict[str, Any]]:
     """Yield each retained episode pair once, with mappings in both directions."""
+    same_dataset = left["dataset_index"] == right["dataset_index"]
     left_states = [_episode_state(episode) for episode in left["episodes"]]
     left_descriptors = [_trajectory_descriptor(state) for state in left_states]
+    emitted_within_pairs: set[tuple[int, int]] = set()
     for right_episode_index, right_episode in enumerate(right["episodes"]):
         right_state = _episode_state(right_episode)
         right_descriptor = _trajectory_descriptor(right_state)
-        left_episode_indices = list(range(len(left_states)))
+        if same_dataset and top_k <= 0 and candidate_pool <= 0:
+            # Full within-dataset pairing: compute the undirected upper triangle exactly once.
+            left_episode_indices = list(range(right_episode_index))
+        else:
+            left_episode_indices = [
+                index for index in range(len(left_states)) if not same_dataset or index != right_episode_index
+            ]
         if candidate_pool > 0 and len(left_episode_indices) > candidate_pool:
             descriptor_distances = [
-                np.linalg.norm(left_descriptor - right_descriptor) for left_descriptor in left_descriptors
+                (np.linalg.norm(left_descriptors[index] - right_descriptor), index)
+                for index in left_episode_indices
             ]
-            left_episode_indices = np.argsort(descriptor_distances)[:candidate_pool].tolist()
+            descriptor_distances.sort(key=lambda item: item[0])
+            left_episode_indices = [index for _, index in descriptor_distances[:candidate_pool]]
 
         candidates = []
         for left_episode_index in left_episode_indices:
@@ -311,13 +259,31 @@ def _iter_dataset_pair(
                     "left_episode_list_index": left_episode_index,
                     "right_episode_list_index": right_episode_index,
                     "normalized_distance": distance
-                    / max(len(left_state["translation"]), len(right_state["translation"])),
+                    / max(len(left["episodes"][left_episode_index]["indices"]), len(right_episode["indices"])),
                     "left_to_right": left_to_right,
                     "right_to_left": right_to_left,
                 }
             )
         candidates.sort(key=lambda item: item["normalized_distance"])
-        yield from (candidates[:top_k] if top_k > 0 else candidates)
+        retained = candidates[:top_k] if top_k > 0 else candidates
+        for candidate in retained:
+            output_candidate = candidate
+            if same_dataset:
+                left_index = candidate["left_episode_list_index"]
+                right_index = candidate["right_episode_list_index"]
+                pair_key = tuple(sorted((left_index, right_index)))
+                if pair_key in emitted_within_pairs:
+                    continue
+                emitted_within_pairs.add(pair_key)
+                if left_index > right_index:
+                    output_candidate = {
+                        **candidate,
+                        "left_episode_list_index": right_index,
+                        "right_episode_list_index": left_index,
+                        "left_to_right": candidate["right_to_left"],
+                        "right_to_left": candidate["left_to_right"],
+                    }
+            yield output_candidate
 
 
 def _encode_mapping(mapping: list[list[int]]) -> bytes:
@@ -389,7 +355,11 @@ def _write_pair_database(
     return count
 
 
-def _parse_pair_filters(values: list[str] | None) -> set[tuple[int, int]] | None:
+def _parse_pair_filters(
+    values: list[str] | None,
+    *,
+    pairing_scope: str,
+) -> set[tuple[int, int]] | None:
     if not values:
         return None
     result = set()
@@ -398,25 +368,32 @@ def _parse_pair_filters(values: list[str] | None) -> set[tuple[int, int]] | None
             first, second = (int(part) for part in value.split(":", maxsplit=1))
         except ValueError as error:
             raise ValueError(f"Invalid --pair {value!r}; expected CONFIG_INDEX:CONFIG_INDEX") from error
-        if first == second:
-            raise ValueError(f"Invalid --pair {value!r}; self-pairs are not generated")
+        if first == second and pairing_scope == "cross_dataset":
+            raise ValueError(f"Invalid --pair {value!r}; within-dataset pairs require within_dataset or both scope")
+        if first != second and pairing_scope == "within_dataset":
+            raise ValueError(f"Invalid --pair {value!r}; cross-dataset pairs require cross_dataset or both scope")
         result.add(tuple(sorted((first, second))))
     return result
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Precompute undirected cross-dataset DTW shards for UOT co-training")
+    parser = argparse.ArgumentParser(description="Precompute undirected DTW shards for UOT/PSA co-training")
     parser.add_argument("--config-name", help="从已注册训练配置读取无向配对参数")
     parser.add_argument("--dataset", action="append", help="手动指定参与配对的数据集路径；可重复传入")
     parser.add_argument("--output-dir", help="输出 manifest.json 和无向分片的目录")
     parser.add_argument("--pair", action="append", help="仅生成指定配置索引对，格式 LEFT:RIGHT；可重复")
+    parser.add_argument(
+        "--pairing-scope",
+        choices=("cross_dataset", "within_dataset", "both"),
+        help="生成跨数据集、数据集内或两者的 episode 配对",
+    )
     parser.add_argument("--overwrite", action="store_true", help="覆盖已存在的分片")
     # 旧逻辑（单 target）使用 --source/--target/--output，不删除历史说明，但新脚本不再接受这三个参数。
     # parser.add_argument("--source", action="append")
     # parser.add_argument("--target")
     # parser.add_argument("--output")
-    parser.add_argument("--xyz-key", action="append", dest="xyz_keys", help="相对起始 XYZ 列；每只手一次")
-    parser.add_argument("--rotation-key", action="append", dest="rotation_keys", help="相对起始 rot6d 列；每只手一次")
+    parser.add_argument("--xyz-key", action="append", dest="xyz_keys", help="绝对 XYZ 列；每只手一次")
+    parser.add_argument("--rotation-key", action="append", dest="rotation_keys", help="绝对 rot6d 列；每只手一次")
     parser.add_argument("--gripper-key", action="append", dest="gripper_keys", help="绝对夹爪状态列；每只手一次")
     parser.add_argument("--top-k", type=int, help="每条 right 轨迹仅保留最近 K 条 left 轨迹；0 表示全部")
     parser.add_argument(
@@ -426,8 +403,11 @@ def main() -> None:
     )
     args = parser.parse_args()
     config_parameters = _pairing_parameters_from_config(args.config_name) if args.config_name else {}
+    if config_parameters.get("pairing_mode") == "action_chunk":
+        parser.error("Use python -m scripts.precompute_action_chunk_dtw for action_chunk pairing")
     dataset_entries = list(enumerate(args.dataset)) if args.dataset is not None else config_parameters.get("datasets")
     output_dir_arg = args.output_dir if args.output_dir is not None else config_parameters.get("output_dir")
+    pairing_scope = args.pairing_scope or config_parameters.get("pairing_scope", "cross_dataset")
     xyz_keys = (
         args.xyz_keys if args.xyz_keys is not None else config_parameters.get("xyz_keys", ["robot0_eef_pos_wrt_start"])
     )
@@ -441,27 +421,53 @@ def main() -> None:
         if args.gripper_keys is not None
         else config_parameters.get("gripper_keys", ["robot0_gripper_width"])
     )
+    cli_uses_legacy_keys = any(value is not None for value in (args.xyz_keys, args.rotation_keys, args.gripper_keys))
+    arm_features = (
+        legacy_arm_features(xyz_keys, rotation_keys, gripper_keys)
+        if cli_uses_legacy_keys or "arm_features" not in config_parameters
+        else config_parameters["arm_features"]
+    )
+    try:
+        feature_blocks = validate_dtw_feature_blocks(
+            config_parameters.get("feature_blocks", DEFAULT_DTW_FEATURE_BLOCKS)
+        )
+    except ValueError as error:
+        parser.error(str(error))
     top_k = args.top_k if args.top_k is not None else config_parameters.get("top_k", 0)
     candidate_pool = (
         args.candidate_pool if args.candidate_pool is not None else config_parameters.get("candidate_pool", 0)
     )
-    if not dataset_entries or len(dataset_entries) < 2:
-        parser.error("At least two --dataset values are required, or use --config-name")
+    if not dataset_entries:
+        parser.error("At least one --dataset value is required, or use --config-name")
+    if pairing_scope == "cross_dataset" and len(dataset_entries) < 2:
+        parser.error("cross_dataset pairing requires at least two datasets")
     if not output_dir_arg:
         parser.error("--output-dir is required, or configure uot.pair_info_dir")
-    if not (len(xyz_keys) == len(rotation_keys) == len(gripper_keys)):
-        raise ValueError("Pass exactly one xyz, rotation and gripper key per arm")
 
     dataset_entries = sorted(dataset_entries)
     dataset_indices = [index for index, _ in dataset_entries]
     if len(set(dataset_indices)) != len(dataset_indices):
         raise ValueError("Dataset config indices must be unique")
-    pair_filters = _parse_pair_filters(args.pair)
+    pair_filters = _parse_pair_filters(args.pair, pairing_scope=pairing_scope)
     selected_index_set = set(dataset_indices)
     if pair_filters is not None:
         invalid_pairs = [pair for pair in pair_filters if not set(pair) <= selected_index_set]
         if invalid_pairs:
             raise ValueError(f"--pair values reference datasets outside the selected set: {invalid_pairs}")
+
+    output_dir = Path(output_dir_arg)
+    manifest_path = output_dir / "manifest.json"
+    if manifest_path.exists():
+        with manifest_path.open(encoding="utf-8") as file:
+            existing_manifest = json.load(file)
+        if existing_manifest.get("pairing") == "action_chunk_distances":
+            parser.error(f"{output_dir} contains an action-chunk DTW artifact; use a different --output-dir")
+        existing_blocks = tuple(existing_manifest.get("dtw_feature_blocks", DEFAULT_DTW_FEATURE_BLOCKS))
+        if existing_blocks != feature_blocks:
+            parser.error(
+                f"{output_dir} contains DTW pairs configured for {existing_blocks}. "
+                f"Use a different --output-dir (or pair_info_dir) for {feature_blocks}."
+            )
 
     datasets = []
     for dataset_index, repo_id in dataset_entries:
@@ -470,40 +476,49 @@ def main() -> None:
             {
                 "dataset_index": dataset_index,
                 "repo_id": repo_id,
-                "episodes": _extract_episodes(repo_id, xyz_keys, rotation_keys, gripper_keys),
+                "episodes": _extract_episodes(repo_id, arm_features, feature_blocks),
             }
         )
 
-    output_dir = Path(output_dir_arg)
     output_dir.mkdir(parents=True, exist_ok=True)
     # manifest 始终描述完整的无向配对图; --pair 只限制本次实际计算的分片。
     # 这样可以安全地分批或并行生成分片, 不会把此前生成的分片从训练入口隐藏掉。
     shard_specs = []
-    for left_position, left in enumerate(datasets):
-        for right in datasets[left_position + 1 :]:
-            pair_key = (left["dataset_index"], right["dataset_index"])
-            stem = f"pair_{pair_key[0]:03d}_{pair_key[1]:03d}"
-            shard_specs.append(
-                {
-                    "left_dataset_index": pair_key[0],
-                    "right_dataset_index": pair_key[1],
-                    "path": f"{stem}.sqlite3",
-                }
-            )
+
+    def append_shard(left: dict[str, Any], right: dict[str, Any]) -> None:
+        pair_key = (left["dataset_index"], right["dataset_index"])
+        stem = f"pair_{pair_key[0]:03d}_{pair_key[1]:03d}"
+        shard_specs.append(
+            {
+                "left_dataset_index": pair_key[0],
+                "right_dataset_index": pair_key[1],
+                "path": f"{stem}.sqlite3",
+            }
+        )
+
+    if pairing_scope in ("cross_dataset", "both"):
+        for left_position, left in enumerate(datasets):
+            for right in datasets[left_position + 1 :]:
+                append_shard(left, right)
+    if pairing_scope in ("within_dataset", "both"):
+        for dataset in datasets:
+            append_shard(dataset, dataset)
 
     manifest = {
         "schema_version": 3,
         "pairing": "undirected_dataset_pairs",
+        "pairing_scope": pairing_scope,
+        "dtw_arm_features": arm_features,
+        "dtw_feature_blocks": feature_blocks,
         "state_keys": {
-            "translation": xyz_keys,
-            "rotation": rotation_keys,
-            "gripper": gripper_keys,
+            "translation": [arm["position"]["key"] for arm in arm_features],
+            "rotation": [arm["rotation"]["key"] for arm in arm_features],
+            "gripper": [arm["gripper"]["key"] for arm in arm_features],
         },
-        "state_definition": "current_frame_episode_rebased_se3_absolute_gripper",
+        "state_definition": "current_frame_absolute_se3_absolute_gripper",
         "state_block_dims": {
-            "translation": 3 * len(xyz_keys),
-            "rotation": 9 * len(rotation_keys),
-            "gripper": len(gripper_keys),
+            block: {"translation": 3, "rotation": 9, "gripper": 1}[block] * len(arm_features)
+            for block in feature_blocks
         },
         "datasets": [
             {
@@ -515,7 +530,7 @@ def main() -> None:
         ],
         "shards": shard_specs,
     }
-    _write_json(output_dir / "manifest.json", manifest)
+    _write_json(manifest_path, manifest)
 
     dataset_by_index = {dataset["dataset_index"]: dataset for dataset in datasets}
     for shard_spec in shard_specs:

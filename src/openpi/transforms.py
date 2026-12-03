@@ -273,10 +273,11 @@ class Normalize(DataTransformFn):
             return data
 
         default_fn = self._normalize_quantile if self.use_quantiles else self._normalize
+        fn = self.key_methods if self.key_methods is not None else default_fn
         return apply_tree(
             data,
             self.norm_stats,
-            self.key_methods,
+            fn,
             strict=self.strict,
             default_fn=default_fn,
         )
@@ -304,16 +305,16 @@ class Normalize(DataTransformFn):
         range_eps: float = 1e-7,
         norm_mask: tuple[bool, ...] | None = None,
     ):
-        assert stats.q01 is not None
-        assert stats.q99 is not None
-
-        # Use min/max if available, else fall back to q01/q99
-        if stats.min is not None and stats.max is not None:
+        # Prefer robust quantile bounds; fall back to absolute min/max when
+        # quantiles are unavailable.
+        if stats.q01 is not None and stats.q99 is not None:
+            input_min = stats.q01[..., : x.shape[-1]]
+            input_max = stats.q99[..., : x.shape[-1]]
+        elif stats.min is not None and stats.max is not None:
             input_min = stats.min[..., : x.shape[-1]]
             input_max = stats.max[..., : x.shape[-1]]
         else:
-            input_min = stats.q01[..., : x.shape[-1]]
-            input_max = stats.q99[..., : x.shape[-1]]
+            raise ValueError("Quantile normalization requires q01/q99 or min/max statistics.")
 
         input_range = input_max - input_min
         ignore_dim = input_range < range_eps
@@ -373,10 +374,11 @@ class Unnormalize(DataTransformFn):
             return data
 
         default_fn = self._unnormalize_quantile if self.use_quantiles else self._unnormalize
+        fn = self.key_methods if self.key_methods is not None else default_fn
         return apply_tree(
             data,
             self.norm_stats,
-            self.key_methods,
+            fn,
             strict=False,
             default_fn=default_fn,
         )
@@ -405,15 +407,21 @@ class Unnormalize(DataTransformFn):
         range_eps: float = 1e-7,
         norm_mask: tuple[bool, ...] | None = None,
     ):
-        assert stats.q01 is not None
-        assert stats.q99 is not None
-
-        if stats.min is not None and stats.max is not None:
-            input_min = stats.min[..., : y.shape[-1]]
-            input_max = stats.max[..., : y.shape[-1]]
+        if stats.q01 is not None and stats.q99 is not None:
+            stats_min = stats.q01
+            stats_max = stats.q99
+        elif stats.min is not None and stats.max is not None:
+            stats_min = stats.min
+            stats_max = stats.max
         else:
-            input_min = stats.q01[..., : y.shape[-1]]
-            input_max = stats.q99[..., : y.shape[-1]]
+            raise ValueError("Quantile unnormalization requires q01/q99 or min/max statistics.")
+
+        # Model outputs may be padded beyond the physical action dimension.
+        # Only unnormalize dimensions covered by the dataset statistics; leave
+        # padded dimensions unchanged for the downstream robot output transform.
+        stats_dim = min(y.shape[-1], stats_min.shape[-1])
+        input_min = stats_min[..., :stats_dim]
+        input_max = stats_max[..., :stats_dim]
 
         input_range = input_max - input_min
         ignore_dim = input_range < range_eps
@@ -428,15 +436,20 @@ class Unnormalize(DataTransformFn):
         offset[ignore_dim] = (output_max + output_min) / 2.0 - input_min[ignore_dim]
 
         if norm_mask is not None:
-            assert len(norm_mask) == y.shape[-1]
+            if len(norm_mask) < stats_dim:
+                raise ValueError(
+                    f"Mask length {len(norm_mask)} is shorter than stats dimension {stats_dim}"
+                )
             scale = scale.copy() if isinstance(scale, np.ndarray) else np.array(scale)
             offset = offset.copy() if isinstance(offset, np.ndarray) else np.array(offset)
-            for dim in range(min(y.shape[-1], len(norm_mask))):
+            for dim in range(stats_dim):
                 if not norm_mask[dim]:
                     scale[..., dim] = 1.0
                     offset[..., dim] = 0.0
 
-        return (y - offset) / scale
+        result = np.array(y, copy=True)
+        result[..., :stats_dim] = (y[..., :stats_dim] - offset) / scale
+        return result
 
 
 
@@ -1219,7 +1232,10 @@ def pad_to_dim(x: np.ndarray, target_dim: int, axis: int = -1, value: float = 0.
 
 def _assert_quantile_stats(norm_stats: at.PyTree[NormStats]) -> None:
     for k, v in flatten_dict(norm_stats).items():
-        if v.q01 is None or v.q99 is None:
+        has_quantiles = v.q01 is not None and v.q99 is not None
+        has_minmax = v.min is not None and v.max is not None
+        if not has_quantiles and not has_minmax:
             raise ValueError(
-                f"quantile stats must be provided if use_quantile_norm is True. Key {k} is missing q01 or q99."
+                "Quantile normalization requires q01/q99 or min/max statistics. "
+                f"Key {k} provides neither complete pair."
             )

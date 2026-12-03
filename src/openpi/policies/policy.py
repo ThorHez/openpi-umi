@@ -62,7 +62,12 @@ class Policy(BasePolicy):
         else:
             # JAX model setup
             self._sample_actions = nnx_utils.module_jit(model.sample_actions)
-            self._rng = rng or jax.random.key(0)
+            self._rng = jax.random.key(0) if rng is None else rng
+
+    def reset_rng(self, rng: at.KeyArrayLike) -> None:
+        """Reset the action-sampling RNG for a JAX policy."""
+        if not self._is_pytorch_model:
+            self._rng = rng
 
     @override
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]

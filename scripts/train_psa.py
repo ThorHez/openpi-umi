@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import importlib.util
 import logging
+import numbers
 import os
 from pathlib import Path
 import platform
@@ -40,6 +41,26 @@ _spec.loader.exec_module(_train_module)
 init_logging = _train_module.init_logging
 init_wandb = _train_module.init_wandb
 init_train_state = _train_module.init_train_state
+
+
+def _format_numeric_metrics(metrics):
+    """Format scalar metrics and keep non-numeric leaves from stopping training."""
+    text_parts = []
+    numeric_metrics = {}
+    for key, value in metrics.items():
+        scalar = value.item() if getattr(value, "shape", None) == () else value
+        if isinstance(scalar, numbers.Number):
+            text_parts.append(f"{key}={float(scalar):.6g}")
+            numeric_metrics[key] = scalar
+        else:
+            logging.warning(
+                "Skipping non-numeric training metric %s=%r (type=%s)",
+                key,
+                scalar,
+                type(scalar).__name__,
+            )
+            text_parts.append(f"{key}={scalar!r}")
+    return ", ".join(text_parts), numeric_metrics
 
 
 def train_step(
@@ -120,6 +141,77 @@ def train_step(
     return new_state, info
 
 
+def observe_bc_psa_grad_ratio(
+    config: _config.TrainConfig,
+    rng: jax.Array,
+    state: training_utils.TrainState,
+    bc_batch: tuple[_model.Observation, _model.Actions],
+    pair_batch: tuple[
+        _model.Observation,
+        _model.Actions,
+        _model.Observation,
+        _model.Actions,
+    ],
+) -> dict[str, jax.Array]:
+    """Recover the BC gradient by subtracting the weighted PSA gradient from the total.
+
+    The training step differentiates L_bc + w L_psa. A second backward of w L_psa,
+    using the same PSA RNG, gives the PSA part of that total. Their difference is
+    ∇L_bc, so the BC loss does not need its own backward.
+    """
+    if config.psa is None:
+        raise ValueError("Missing PSA config")
+    model = nnx.merge(state.model_def, state.params)
+    model.train()
+    train_rng = jax.random.fold_in(rng, state.step)
+    bc_rng = train_rng
+    psa_rng = jax.random.fold_in(train_rng, 0x505341)
+    bc_observation, actions = bc_batch
+    source_observation, source_actions, target_observation, target_actions = pair_batch
+    weight = config.psa.alignment_weight
+    diff_state = nnx.DiffState(0, config.trainable_filter)
+
+    def total_loss_fn(model):
+        bc_loss = jnp.mean(model.compute_loss(bc_rng, bc_observation, actions, train=True))
+        psa_surrogate, _psa_metrics = compute_psa_alignment_loss(
+            model,
+            psa_rng,
+            source_observation,
+            source_actions,
+            target_observation,
+            target_actions,
+            train=True,
+        )
+        return bc_loss + weight * psa_surrogate
+
+    def weighted_psa_fn(model):
+        psa_surrogate, _psa_metrics = compute_psa_alignment_loss(
+            model,
+            psa_rng,
+            source_observation,
+            source_actions,
+            target_observation,
+            target_actions,
+            train=True,
+        )
+        return weight * psa_surrogate
+
+    _total_loss, total_grads = nnx.value_and_grad(total_loss_fn, argnums=diff_state)(model)
+    _weighted_psa, psa_grads = nnx.value_and_grad(weighted_psa_fn, argnums=diff_state)(model)
+    bc_grads = jax.tree.map(lambda total, psa: total - psa, total_grads, psa_grads)
+
+    bc_norm = optax.global_norm(bc_grads)
+    psa_norm = optax.global_norm(psa_grads)
+    total_norm = optax.global_norm(total_grads)
+    denom = jnp.maximum(bc_norm, jnp.asarray(1e-12, dtype=bc_norm.dtype))
+    return {
+        "grad_norm_bc": bc_norm,
+        "grad_norm_psa_weighted": psa_norm,
+        "grad_norm_total": total_norm,
+        "grad_ratio_psa_over_bc": psa_norm / denom,
+    }
+
+
 def main(config: _config.TrainConfig) -> None:
     init_logging()
     logging.info("Running last-layer prefix-KV PSA co-training on: %s", platform.node())
@@ -162,6 +254,26 @@ def main(config: _config.TrainConfig) -> None:
     )
 
     start_step = int(train_state.step)
+    if config.psa.observe_grad_ratio:
+        pobserve = jax.jit(
+            functools.partial(observe_bc_psa_grad_ratio, config),
+            in_shardings=(replicated_sharding, train_state_sharding, data_sharding, data_sharding),
+            out_shardings=replicated_sharding,
+        )
+        with sharding.set_mesh(mesh):
+            ratio_info = pobserve(train_rng, train_state, bc_batch, pair_batch)
+        ratio_info = {key: float(value) for key, value in jax.device_get(ratio_info).items()}
+        ratio_text = (
+            "[GradRatio] initial batch "
+            f"||w∇PSA||/||∇BC||={ratio_info['grad_ratio_psa_over_bc']:.6g} "
+            f"bc={ratio_info['grad_norm_bc']:.6g} "
+            f"weighted_psa={ratio_info['grad_norm_psa_weighted']:.6g} "
+            f"total={ratio_info['grad_norm_total']:.6g}"
+        )
+        logging.info(ratio_text)
+        print(ratio_text, flush=True)
+        if config.wandb_enabled:
+            wandb.log(ratio_info, step=start_step)
     progress = tqdm.tqdm(
         range(start_step, config.num_train_steps),
         initial=start_step,
@@ -175,9 +287,9 @@ def main(config: _config.TrainConfig) -> None:
         infos.append(info)
         if step % config.log_interval == 0:
             reduced = jax.device_get(jax.tree.map(jnp.mean, common_utils.stack_forest(infos)))
-            metric_text = ", ".join(f"{key}={value:.4f}" for key, value in reduced.items())
+            metric_text, numeric_reduced = _format_numeric_metrics(reduced)
             progress.write(f"Step {step}: {metric_text}")
-            wandb.log(reduced, step=step)
+            wandb.log(numeric_reduced, step=step)
             infos = []
         bc_batch, pair_batch = next(bc_iter), next(pair_iter)
         if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
