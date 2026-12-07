@@ -1,4 +1,4 @@
-"""Shared DTW feature extraction for offline pairing and UOT labels."""
+"""Shared DTW feature extraction for offline pairing."""
 
 from __future__ import annotations
 
@@ -41,18 +41,6 @@ def legacy_arm_features(
             xyz_keys, rotation_keys, gripper_keys, strict=True
         )
     ]
-
-
-def arm_features_from_manifest(manifest: dict[str, Any]) -> list[dict[str, Any]]:
-    """Read structured specs, with schema-v3 legacy manifests as a fallback."""
-    if features := manifest.get("dtw_arm_features"):
-        return features
-    state_keys = manifest["state_keys"]
-    return legacy_arm_features(
-        state_keys["translation"],
-        state_keys["rotation"],
-        state_keys["gripper"],
-    )
 
 
 def _column(dataset, key: str) -> np.ndarray:

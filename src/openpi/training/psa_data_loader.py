@@ -11,10 +11,10 @@ import openpi.models.model as _model
 from openpi.training.action_chunk_dtw import ActionChunkPairedDataset
 import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
+from openpi.training.dtw_data_loader import DTWPairedDataset
 from openpi.training.dtw_features import legacy_arm_features
 from openpi.training.multi_data_loader import MultiDataLoaderImpl
 from openpi.training.multi_data_loader import create_multi_data_loader
-from openpi.training.uot_data_loader import DTWPairedDataset
 
 
 class PSAPairedDataLoader:
@@ -95,7 +95,6 @@ def create_psa_loaders(
             distance_cutoff=config.psa.dtw_distance_cutoff,
             distance_sharpness=config.psa.dtw_distance_sharpness,
             temporal_window=config.psa.temporal_window,
-            include_labels=False,
         )
     torch_loader = _data_loader.TorchDataLoader(
         paired_dataset,

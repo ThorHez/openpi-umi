@@ -2,9 +2,8 @@
 
 ## 目标与边界
 
-该训练路径在现有行为克隆（BC）之外增加 policy-sensitive alignment（PSA），不修改原有 `scripts/train.py` 与 `scripts/train_uot.py` 的行为。
+该训练路径在现有行为克隆（BC）之外增加 policy-sensitive alignment（PSA）。
 
-- 不使用 OT 或 Sinkhorn。
 - 配对完全复用仓库的无向 DTW 数据与 `DTWPairedDataset`。
 - DTW 距离只用于候选配对的采样概率：
 
@@ -15,7 +14,7 @@
 - 新入口：`scripts/train_psa.py`。
 - 新配置：`openpi_tablecloth_generalization_v0_psa_last_kv`。
 
-新配置是 `_CONFIGS` 中显式定义的独立 `TrainConfig`，不通过 `dataclasses.replace` 继承，也不依赖 `UOTConfig`。其中明确写出与 tablecloth v0 相同的 10 个数据集、`[1.0] * 10` 权重、优化器、基础 checkpoint 与 BC batch size。
+新配置是 `_CONFIGS` 中显式定义的独立 `TrainConfig`，不通过 `dataclasses.replace` 继承。其中明确写出与 tablecloth v0 相同的 10 个数据集、`[1.0] * 10` 权重、优化器、基础 checkpoint 与 BC batch size。
 
 ## 表征定义
 
@@ -74,7 +73,7 @@ M_{ij}\odot(z_i-z_j)
 
 ## 独立配置
 
-`PSAConfig` 自己保存以下参数，不读取 `config.uot`：
+`PSAConfig` 保存以下参数：
 
 - DTW shard 目录和参与配对的数据集索引；
 - DTW state keys、top-k 与 candidate pool；

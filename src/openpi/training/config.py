@@ -2935,7 +2935,6 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
         )
 
 
-# === [论文 Ours/UOT] 联合训练参数：集中管理论文损失、采样比例和 DTW 配对文件。 ===
 @dataclasses.dataclass(frozen=True)
 class DTWFieldConfig:
     """Select a full vector column or a contiguous slice from it."""
@@ -2962,39 +2961,18 @@ class DTWArmFeatureConfig:
 
 
 @dataclasses.dataclass(frozen=True)
-class UOTConfig:
-    """Sim-and-Real Co-Training 的 Ours 配置；此处把 source/target 泛化为跨场景数据。"""
+class DTWConfig:
+    """Offline episode DTW pairing for configurations without PSA."""
 
-    enabled: bool = False
-    # 旧逻辑（单 target）：一个 pair_info 文件固定一个 target，其余指定数据集只作为 source。
-    # pair_info_path: str = ""
-    # target_dataset_index: int = -1
-    # pair_source_dataset_indices: tuple[int, ...] | None = None
-    # 新逻辑（无向分片）：参与数据集两两只计算一次 DTW，每个数据集的帧都可作为训练锚点。
     pair_info_dir: str = ""
-    # ``None`` 表示 MultiDataConfigFactory.datasets 中的所有数据集都参与无向配对。
     pair_dataset_indices: tuple[int, ...] | None = None
     pairing_scope: Literal["cross_dataset", "within_dataset", "both"] = "cross_dataset"
-    # Structured absolute-pose fields. None preserves legacy separate rotation6d key lists.
     dtw_arm_features: tuple[DTWArmFeatureConfig, ...] | None = None
     dtw_xyz_keys: tuple[str, ...] = ("robot0_eef_pos_wrt_start",)
     dtw_rotation_keys: tuple[str, ...] = ("robot0_eef_rot_axis_angle_wrt_start",)
     dtw_gripper_keys: tuple[str, ...] = ("robot0_gripper_width",)
     dtw_top_k: int = 0
     dtw_candidate_pool: int = 0
-    ot_batch_size: int = 128
-    alignment_weight: float = 0.1
-    embedding_cost_scale: float = 1.0
-    label_cost_scale: float = 1.0
-    entropy_reg: float = 5e-4
-    marginal_relaxation: float = 1e-3
-    sinkhorn_iterations: int = 1000
-    # === [论文 Ours/UOT] 对齐官方 heuristic=true：以 I/N 作为 KL 参考测度。 ===
-    diagonal_reference: bool = False
-    dtw_distance_cutoff: float = 5.0
-    dtw_distance_sharpness: float = 10.0
-    temporal_window: int = 10
-    # Blocks used for offline DTW pairing. ("translation",) selects XYZ only.
     dtw_feature_blocks: tuple[DTWFeatureBlock, ...] = DEFAULT_DTW_FEATURE_BLOCKS
 
 
@@ -3031,6 +3009,17 @@ class PSAConfig:
 
 
 @dataclasses.dataclass(frozen=True)
+class ClassAlignmentConfig:
+    """CLASS contrastive alignment using a precomputed action-chunk DTW artifact."""
+
+    pair_info_dir: str
+    batch_size: int = 64
+    dist_quantile: float = 0.025
+    temperature: float = 0.05
+    alignment_weight: float = 0.01
+
+
+@dataclasses.dataclass(frozen=True)
 class TrainConfig:
     # Name of the config. Must be unique. Will be used to reference this config.
     name: tyro.conf.Suppress[str]
@@ -3063,8 +3052,8 @@ class TrainConfig:
     # Determines the data to be trained on.
     data: DataConfigFactory = dataclasses.field(default_factory=FakeDataConfig)
 
-    # === [论文 Ours/UOT] 为空时保持所有原训练入口行为不变，仅 train_uot.py 会读取该配置。 ===
-    uot: UOTConfig | None = None
+    # Optional parameters for offline episode DTW pairing.
+    dtw: DTWConfig | None = None
     # PSA is opt-in and is consumed only by scripts/train_psa.py.
     psa: PSAConfig | None = None
 
@@ -3121,6 +3110,9 @@ class TrainConfig:
     eval_interval: int = 1000
     # Number of validation batches per evaluation round.
     eval_batches: int = 10
+
+    # Optional; consumed by scripts/train_class.py.
+    class_alignment: ClassAlignmentConfig | None = None
 
     @property
     def assets_dirs(self) -> pathlib.Path:
@@ -4072,104 +4064,6 @@ _CONFIGS = [
         batch_size=64,
     ),
     TrainConfig(
-        name="pi05_robotwin_stamp_seal_demo_clean",
-        model=pi0_config.Pi0Config(
-            pi05=True,
-            action_dim=32,
-            action_horizon=16,
-            action_loss_mask=(1.0,) * 14 + (0.0,) * 18,
-        ),
-        data=LeRobotAlohaDataConfig(
-            repo_id=(
-                "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/robotwin_stamp_seal_demo_clean"
-            ),
-            assets=AssetsConfig(asset_id="local/robotwin_stamp_seal_demo_clean"),
-            adapt_to_pi=False,
-            use_delta_joint_actions=True,
-            repack_transforms=_transforms.Group(
-                inputs=[
-                    _transforms.RepackTransform(
-                        {
-                            "images": {
-                                "cam_high": "observation.images.cam_high",
-                                "cam_left_wrist": "observation.images.cam_left_wrist",
-                                "cam_right_wrist": "observation.images.cam_right_wrist",
-                            },
-                            "state": "observation.state",
-                            "actions": "action",
-                            "prompt": "prompt",
-                        }
-                    )
-                ]
-            ),
-            base_config=DataConfig(prompt_from_task=True),
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
-        ),
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=0,
-            peak_lr=1e-5,
-            decay_steps=2_500,
-            decay_lr=1e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.99,
-        num_train_steps=2_500,
-        batch_size=64,
-        save_interval=500,
-        keep_period=500,
-    ),
-    TrainConfig(
-        name="pi05_robotwin_stamp_seal_demo_randomized",
-        model=pi0_config.Pi0Config(
-            pi05=True,
-            action_dim=32,
-            action_horizon=16,
-            action_loss_mask=(1.0,) * 14 + (0.0,) * 18,
-        ),
-        data=LeRobotAlohaDataConfig(
-            repo_id=(
-                "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/robotwin_stamp_seal_demo_randomized"
-            ),
-            assets=AssetsConfig(asset_id="local/robotwin_stamp_seal_demo_randomized"),
-            adapt_to_pi=False,
-            use_delta_joint_actions=True,
-            repack_transforms=_transforms.Group(
-                inputs=[
-                    _transforms.RepackTransform(
-                        {
-                            "images": {
-                                "cam_high": "observation.images.cam_high",
-                                "cam_left_wrist": "observation.images.cam_left_wrist",
-                                "cam_right_wrist": "observation.images.cam_right_wrist",
-                            },
-                            "state": "observation.state",
-                            "actions": "action",
-                            "prompt": "prompt",
-                        }
-                    )
-                ]
-            ),
-            base_config=DataConfig(prompt_from_task=True),
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
-        ),
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=0,
-            peak_lr=1e-5,
-            decay_steps=2_500,
-            decay_lr=1e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.99,
-        num_train_steps=2_500,
-        batch_size=64,
-        save_interval=500,
-        keep_period=500,
-    ),
-    TrainConfig(
         name="pi05_robotwin_hanging_mug_demo_randomized",
         model=pi0_config.Pi0Config(
             pi05=True,
@@ -4248,6 +4142,7 @@ _CONFIGS = [
         ema_decay=0.99,
         num_train_steps=2_000,
         batch_size=64,
+        fsdp_devices=4,
         save_interval=1_000,
         keep_period=1_000,
     ),
@@ -4335,6 +4230,503 @@ _CONFIGS = [
         keep_period=1_000,
     ),
     TrainConfig(
+        name="pi05_robotwin_hanging_mug_demo_randomized_eef_psa_xyz_wxyz_action_chunk",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+            action_loss_mask=(1.0,) * 16 + (0.0,) * 16,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=32,
+            use_merged_norm_stats=False,
+            datasets=[
+                LeRobotAlohaEefDataConfig(
+                    repo_id=(
+                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
+                        "robotwin_hanging_mug_demo_randomized"
+                    ),
+                    assets=AssetsConfig(
+                        assets_dir=(
+                            "/data4/casper/openpi-umi-robustness/assets/"
+                            "pi05_robotwin_hanging_mug_demo_randomized_eef"
+                        ),
+                        asset_id="local/robotwin_hanging_mug_demo_randomized_eef",
+                    ),
+                    base_config=DataConfig(prompt_from_task=True),
+                ),
+            ],
+        ),
+        psa=PSAConfig(
+            enabled=True,
+            pairing_mode="action_chunk",
+            pair_info_dir=(
+                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
+                "robotwin_hanging_mug_demo_randomized_within_absolute_xyz_wxyz_chunk_h16"
+            ),
+            dtw_feature_blocks=("translation", "rotation"),
+            pair_dataset_indices=(0,),
+            pairing_scope="within_dataset",
+            dtw_arm_features=(
+                DTWArmFeatureConfig(
+                    position=DTWFieldConfig("observation.left_eef_pose", 0, 3),
+                    rotation=DTWRotationFieldConfig(
+                        "observation.left_eef_pose",
+                        start=3,
+                        stop=7,
+                        representation="quaternion_wxyz",
+                    ),
+                    gripper=DTWFieldConfig("observation.left_gripper"),
+                ),
+                DTWArmFeatureConfig(
+                    position=DTWFieldConfig("observation.right_eef_pose", 0, 3),
+                    rotation=DTWRotationFieldConfig(
+                        "observation.right_eef_pose",
+                        start=3,
+                        stop=7,
+                        representation="quaternion_wxyz",
+                    ),
+                    gripper=DTWFieldConfig("observation.right_gripper"),
+                ),
+            ),
+            dtw_chunk_horizon=16,
+            # P0.05 is the lowest 0.05% of finite window-pair distances.
+            dtw_chunk_quantile=0.0005,
+            pair_batch_size=16,
+            alignment_weight=0.1,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=0,
+            peak_lr=1e-5,
+            decay_steps=2_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.99,
+        num_train_steps=2_000,
+        batch_size=64,
+        fsdp_devices=4,
+        save_interval=1_000,
+        keep_period=1_000,
+    ),
+    TrainConfig(
+        name="pi05_robotwin_click_bell_demo_randomized_eef_bc",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+            action_loss_mask=(1.0,) * 16 + (0.0,) * 16,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=32,
+            use_merged_norm_stats=False,
+            datasets=[
+                LeRobotAlohaEefDataConfig(
+                    repo_id=(
+                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
+                        "robotwin_click_bell_demo_randomized"
+                    ),
+                    assets=AssetsConfig(
+                        asset_id="local/robotwin_click_bell_demo_randomized_eef",
+                    ),
+                    base_config=DataConfig(prompt_from_task=True),
+                ),
+            ],
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=0,
+            peak_lr=1e-5,
+            decay_steps=1_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.99,
+        num_train_steps=1_000,
+        batch_size=64,
+        fsdp_devices=4,
+        save_interval=1_000,
+        keep_period=1_000,
+    ),
+    TrainConfig(
+        name="pi05_robotwin_click_bell_demo_randomized_eef_psa",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+            action_loss_mask=(1.0,) * 16 + (0.0,) * 16,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=32,
+            use_merged_norm_stats=False,
+            datasets=[
+                LeRobotAlohaEefDataConfig(
+                    repo_id=(
+                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
+                        "robotwin_click_bell_demo_randomized"
+                    ),
+                    assets=AssetsConfig(
+                        assets_dir=(
+                            "/data4/casper/openpi-umi-robustness/assets/"
+                            "pi05_robotwin_click_bell_demo_randomized_eef_bc"
+                        ),
+                        asset_id="local/robotwin_click_bell_demo_randomized_eef",
+                    ),
+                    base_config=DataConfig(prompt_from_task=True),
+                ),
+            ],
+        ),
+        psa=PSAConfig(
+            enabled=True,
+            pairing_mode="action_chunk",
+            pair_info_dir=(
+                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
+                "robotwin_click_bell_demo_randomized_within_absolute_xyz_chunk_h16"
+            ),
+            dtw_feature_blocks=("translation",),
+            pair_dataset_indices=(0,),
+            pairing_scope="within_dataset",
+            dtw_arm_features=(
+                DTWArmFeatureConfig(
+                    position=DTWFieldConfig("observation.left_eef_pose", 0, 3),
+                    rotation=DTWRotationFieldConfig(
+                        "observation.left_eef_pose",
+                        start=3,
+                        stop=7,
+                        representation="quaternion_wxyz",
+                    ),
+                    gripper=DTWFieldConfig("observation.left_gripper"),
+                ),
+                DTWArmFeatureConfig(
+                    position=DTWFieldConfig("observation.right_eef_pose", 0, 3),
+                    rotation=DTWRotationFieldConfig(
+                        "observation.right_eef_pose",
+                        start=3,
+                        stop=7,
+                        representation="quaternion_wxyz",
+                    ),
+                    gripper=DTWFieldConfig("observation.right_gripper"),
+                ),
+            ),
+            dtw_chunk_horizon=16,
+            # P0.05 is the lowest 0.05% of finite window-pair distances.
+            dtw_chunk_quantile=0.0005,
+            pair_batch_size=16,
+            alignment_weight=0.1,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=0,
+            peak_lr=1e-5,
+            decay_steps=1_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.99,
+        num_train_steps=1_000,
+        batch_size=64,
+        fsdp_devices=4,
+        save_interval=1_000,
+        keep_period=1_000,
+    ),
+    TrainConfig(
+        name="pi05_robotwin_click_bell_demo_randomized_eef_psa_xyz_wxyz_action_chunk",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+            action_loss_mask=(1.0,) * 16 + (0.0,) * 16,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=32,
+            use_merged_norm_stats=False,
+            datasets=[
+                LeRobotAlohaEefDataConfig(
+                    repo_id=(
+                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
+                        "robotwin_click_bell_demo_randomized"
+                    ),
+                    assets=AssetsConfig(
+                        assets_dir=(
+                            "/data4/casper/openpi-umi-robustness/assets/"
+                            "pi05_robotwin_click_bell_demo_randomized_eef_bc"
+                        ),
+                        asset_id="local/robotwin_click_bell_demo_randomized_eef",
+                    ),
+                    base_config=DataConfig(prompt_from_task=True),
+                ),
+            ],
+        ),
+        psa=PSAConfig(
+            enabled=True,
+            pairing_mode="action_chunk",
+            pair_info_dir=(
+                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
+                "robotwin_click_bell_demo_randomized_within_absolute_xyz_wxyz_chunk_h16"
+            ),
+            dtw_feature_blocks=("translation", "rotation"),
+            pair_dataset_indices=(0,),
+            pairing_scope="within_dataset",
+            dtw_arm_features=(
+                DTWArmFeatureConfig(
+                    position=DTWFieldConfig("observation.left_eef_pose", 0, 3),
+                    rotation=DTWRotationFieldConfig(
+                        "observation.left_eef_pose",
+                        start=3,
+                        stop=7,
+                        representation="quaternion_wxyz",
+                    ),
+                    gripper=DTWFieldConfig("observation.left_gripper"),
+                ),
+                DTWArmFeatureConfig(
+                    position=DTWFieldConfig("observation.right_eef_pose", 0, 3),
+                    rotation=DTWRotationFieldConfig(
+                        "observation.right_eef_pose",
+                        start=3,
+                        stop=7,
+                        representation="quaternion_wxyz",
+                    ),
+                    gripper=DTWFieldConfig("observation.right_gripper"),
+                ),
+            ),
+            dtw_chunk_horizon=16,
+            # P0.05 is the lowest 0.05% of finite window-pair distances.
+            dtw_chunk_quantile=0.0005,
+            pair_batch_size=16,
+            alignment_weight=0.1,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=0,
+            peak_lr=1e-5,
+            decay_steps=1_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.99,
+        num_train_steps=1_000,
+        batch_size=64,
+        fsdp_devices=4,
+        save_interval=1_000,
+        keep_period=1_000,
+    ),
+    TrainConfig(
+        name="pi05_robotwin_beat_block_hammer_demo_randomized_eef_bc",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+            action_loss_mask=(1.0,) * 16 + (0.0,) * 16,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=32,
+            use_merged_norm_stats=False,
+            datasets=[
+                LeRobotAlohaEefDataConfig(
+                    repo_id=(
+                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
+                        "robotwin_beat_block_hammer_demo_randomized"
+                    ),
+                    assets=AssetsConfig(
+                        asset_id="local/robotwin_beat_block_hammer_demo_randomized_eef",
+                    ),
+                    base_config=DataConfig(prompt_from_task=True),
+                ),
+            ],
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=0,
+            peak_lr=1e-5,
+            decay_steps=1_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.99,
+        num_train_steps=1_000,
+        batch_size=64,
+        fsdp_devices=4,
+        save_interval=1_000,
+        keep_period=1_000,
+    ),
+    TrainConfig(
+        name="pi05_robotwin_beat_block_hammer_demo_randomized_eef_psa",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+            action_loss_mask=(1.0,) * 16 + (0.0,) * 16,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=32,
+            use_merged_norm_stats=False,
+            datasets=[
+                LeRobotAlohaEefDataConfig(
+                    repo_id=(
+                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
+                        "robotwin_beat_block_hammer_demo_randomized"
+                    ),
+                    assets=AssetsConfig(
+                        assets_dir=(
+                            "/data4/casper/openpi-umi-robustness/assets/"
+                            "pi05_robotwin_beat_block_hammer_demo_randomized_eef_bc"
+                        ),
+                        asset_id="local/robotwin_beat_block_hammer_demo_randomized_eef",
+                    ),
+                    base_config=DataConfig(prompt_from_task=True),
+                ),
+            ],
+        ),
+        psa=PSAConfig(
+            enabled=True,
+            pairing_mode="action_chunk",
+            pair_info_dir=(
+                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
+                "robotwin_beat_block_hammer_demo_randomized_within_absolute_xyz_chunk_h16"
+            ),
+            dtw_feature_blocks=("translation",),
+            pair_dataset_indices=(0,),
+            pairing_scope="within_dataset",
+            dtw_arm_features=(
+                DTWArmFeatureConfig(
+                    position=DTWFieldConfig("observation.left_eef_pose", 0, 3),
+                    rotation=DTWRotationFieldConfig(
+                        "observation.left_eef_pose",
+                        start=3,
+                        stop=7,
+                        representation="quaternion_wxyz",
+                    ),
+                    gripper=DTWFieldConfig("observation.left_gripper"),
+                ),
+                DTWArmFeatureConfig(
+                    position=DTWFieldConfig("observation.right_eef_pose", 0, 3),
+                    rotation=DTWRotationFieldConfig(
+                        "observation.right_eef_pose",
+                        start=3,
+                        stop=7,
+                        representation="quaternion_wxyz",
+                    ),
+                    gripper=DTWFieldConfig("observation.right_gripper"),
+                ),
+            ),
+            dtw_chunk_horizon=16,
+            # P0.05 is the lowest 0.05% of finite window-pair distances.
+            dtw_chunk_quantile=0.0005,
+            pair_batch_size=16,
+            alignment_weight=0.1,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=0,
+            peak_lr=1e-5,
+            decay_steps=1_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.99,
+        num_train_steps=1_000,
+        batch_size=64,
+        fsdp_devices=4,
+        save_interval=1_000,
+        keep_period=1_000,
+    ),
+    TrainConfig(
+        name="pi05_robotwin_beat_block_hammer_demo_randomized_eef_psa_xyz_wxyz_action_chunk",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+            action_loss_mask=(1.0,) * 16 + (0.0,) * 16,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=32,
+            use_merged_norm_stats=False,
+            datasets=[
+                LeRobotAlohaEefDataConfig(
+                    repo_id=(
+                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
+                        "robotwin_beat_block_hammer_demo_randomized"
+                    ),
+                    assets=AssetsConfig(
+                        assets_dir=(
+                            "/data4/casper/openpi-umi-robustness/assets/"
+                            "pi05_robotwin_beat_block_hammer_demo_randomized_eef_bc"
+                        ),
+                        asset_id="local/robotwin_beat_block_hammer_demo_randomized_eef",
+                    ),
+                    base_config=DataConfig(prompt_from_task=True),
+                ),
+            ],
+        ),
+        psa=PSAConfig(
+            enabled=True,
+            pairing_mode="action_chunk",
+            pair_info_dir=(
+                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
+                "robotwin_beat_block_hammer_demo_randomized_within_absolute_xyz_wxyz_chunk_h16"
+            ),
+            dtw_feature_blocks=("translation", "rotation"),
+            pair_dataset_indices=(0,),
+            pairing_scope="within_dataset",
+            dtw_arm_features=(
+                DTWArmFeatureConfig(
+                    position=DTWFieldConfig("observation.left_eef_pose", 0, 3),
+                    rotation=DTWRotationFieldConfig(
+                        "observation.left_eef_pose",
+                        start=3,
+                        stop=7,
+                        representation="quaternion_wxyz",
+                    ),
+                    gripper=DTWFieldConfig("observation.left_gripper"),
+                ),
+                DTWArmFeatureConfig(
+                    position=DTWFieldConfig("observation.right_eef_pose", 0, 3),
+                    rotation=DTWRotationFieldConfig(
+                        "observation.right_eef_pose",
+                        start=3,
+                        stop=7,
+                        representation="quaternion_wxyz",
+                    ),
+                    gripper=DTWFieldConfig("observation.right_gripper"),
+                ),
+            ),
+            dtw_chunk_horizon=16,
+            # P0.05 is the lowest 0.05% of finite window-pair distances.
+            dtw_chunk_quantile=0.0005,
+            pair_batch_size=16,
+            alignment_weight=0.1,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=0,
+            peak_lr=1e-5,
+            decay_steps=1_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.99,
+        num_train_steps=1_000,
+        batch_size=64,
+        fsdp_devices=4,
+        save_interval=1_000,
+        keep_period=1_000,
+    ),
+    TrainConfig(
         name="pi05_robotwin_stamp_seal_demo_randomized_eef",
         model=pi0_config.Pi0Config(
             pi05=True,
@@ -4415,6 +4807,213 @@ _CONFIGS = [
         num_train_steps=1_000,
         batch_size=64,
         fsdp_devices=4,
+        save_interval=1_000,
+        keep_period=1_000,
+    ),
+    TrainConfig(
+        name="pi05_robotwin_place_container_plate_demo_randomized_eef_bc",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+            action_loss_mask=(1.0,) * 16 + (0.0,) * 16,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=32,
+            use_merged_norm_stats=False,
+            weights=[1.0],
+            datasets=[
+                LeRobotAlohaEefDataConfig(
+                    repo_id=(
+                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
+                        "robotwin_place_container_plate_demo_randomized"
+                    ),
+                    assets=AssetsConfig(
+                        asset_id="local/robotwin_place_container_plate_demo_randomized_eef",
+                    ),
+                    base_config=DataConfig(prompt_from_task=True),
+                ),
+            ],
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=0,
+            peak_lr=1e-5,
+            decay_steps=1_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.99,
+        num_train_steps=1_000,
+        batch_size=64,
+        save_interval=1_000,
+        keep_period=1_000,
+    ),
+    TrainConfig(
+        name="pi05_robotwin_place_container_plate_demo_randomized_eef_psa",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+            action_loss_mask=(1.0,) * 16 + (0.0,) * 16,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=32,
+            use_merged_norm_stats=False,
+            weights=[1.0],
+            datasets=[
+                LeRobotAlohaEefDataConfig(
+                    repo_id=(
+                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
+                        "robotwin_place_container_plate_demo_randomized"
+                    ),
+                    assets=AssetsConfig(
+                        assets_dir=(
+                            "/data4/casper/openpi-umi-robustness/assets/"
+                            "pi05_robotwin_place_container_plate_demo_randomized_eef_bc"
+                        ),
+                        asset_id="local/robotwin_place_container_plate_demo_randomized_eef",
+                    ),
+                    base_config=DataConfig(prompt_from_task=True),
+                ),
+            ],
+        ),
+        psa=PSAConfig(
+            enabled=True,
+            pairing_mode="action_chunk",
+            pair_info_dir=(
+                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
+                "robotwin_place_container_plate_demo_randomized_within_absolute_xyz_chunk_h16"
+            ),
+            dtw_feature_blocks=("translation",),
+            pair_dataset_indices=(0,),
+            pairing_scope="within_dataset",
+            dtw_arm_features=(
+                DTWArmFeatureConfig(
+                    position=DTWFieldConfig("observation.left_eef_pose", 0, 3),
+                    rotation=DTWRotationFieldConfig(
+                        "observation.left_eef_pose",
+                        start=3,
+                        stop=7,
+                        representation="quaternion_wxyz",
+                    ),
+                    gripper=DTWFieldConfig("observation.left_gripper"),
+                ),
+                DTWArmFeatureConfig(
+                    position=DTWFieldConfig("observation.right_eef_pose", 0, 3),
+                    rotation=DTWRotationFieldConfig(
+                        "observation.right_eef_pose",
+                        start=3,
+                        stop=7,
+                        representation="quaternion_wxyz",
+                    ),
+                    gripper=DTWFieldConfig("observation.right_gripper"),
+                ),
+            ),
+            dtw_chunk_horizon=16,
+            # P0.05 is the lowest 0.05% of finite window-pair distances.
+            dtw_chunk_quantile=0.0005,
+            pair_batch_size=16,
+            alignment_weight=0.1,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=0,
+            peak_lr=1e-5,
+            decay_steps=1_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.99,
+        num_train_steps=1_000,
+        batch_size=64,
+        save_interval=1_000,
+        keep_period=1_000,
+    ),
+    TrainConfig(
+        name="pi05_robotwin_place_container_plate_demo_randomized_eef_psa_xyz_wxyz_action_chunk",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+            action_loss_mask=(1.0,) * 16 + (0.0,) * 16,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=32,
+            use_merged_norm_stats=False,
+            weights=[1.0],
+            datasets=[
+                LeRobotAlohaEefDataConfig(
+                    repo_id=(
+                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
+                        "robotwin_place_container_plate_demo_randomized"
+                    ),
+                    assets=AssetsConfig(
+                        assets_dir=(
+                            "/data4/casper/openpi-umi-robustness/assets/"
+                            "pi05_robotwin_place_container_plate_demo_randomized_eef_bc"
+                        ),
+                        asset_id="local/robotwin_place_container_plate_demo_randomized_eef",
+                    ),
+                    base_config=DataConfig(prompt_from_task=True),
+                ),
+            ],
+        ),
+        psa=PSAConfig(
+            enabled=True,
+            pairing_mode="action_chunk",
+            pair_info_dir=(
+                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
+                "robotwin_place_container_plate_demo_randomized_within_absolute_xyz_wxyz_chunk_h16"
+            ),
+            dtw_feature_blocks=("translation", "rotation"),
+            pair_dataset_indices=(0,),
+            pairing_scope="within_dataset",
+            dtw_arm_features=(
+                DTWArmFeatureConfig(
+                    position=DTWFieldConfig("observation.left_eef_pose", 0, 3),
+                    rotation=DTWRotationFieldConfig(
+                        "observation.left_eef_pose",
+                        start=3,
+                        stop=7,
+                        representation="quaternion_wxyz",
+                    ),
+                    gripper=DTWFieldConfig("observation.left_gripper"),
+                ),
+                DTWArmFeatureConfig(
+                    position=DTWFieldConfig("observation.right_eef_pose", 0, 3),
+                    rotation=DTWRotationFieldConfig(
+                        "observation.right_eef_pose",
+                        start=3,
+                        stop=7,
+                        representation="quaternion_wxyz",
+                    ),
+                    gripper=DTWFieldConfig("observation.right_gripper"),
+                ),
+            ),
+            dtw_chunk_horizon=16,
+            # P0.05 is the lowest 0.05% of finite window-pair distances.
+            dtw_chunk_quantile=0.0005,
+            pair_batch_size=16,
+            alignment_weight=0.1,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=0,
+            peak_lr=1e-5,
+            decay_steps=1_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.99,
+        num_train_steps=1_000,
+        batch_size=64,
         save_interval=1_000,
         keep_period=1_000,
     ),
@@ -4518,403 +5117,6 @@ _CONFIGS = [
         keep_period=500,
     ),
     TrainConfig(
-        name="pi05_robotwin_stamp_seal_demo_randomized_psa",
-        model=pi0_config.Pi0Config(
-            pi05=True,
-            action_dim=32,
-            action_horizon=16,
-            action_loss_mask=(1.0,) * 14 + (0.0,) * 18,
-        ),
-        data=MultiDataConfigFactory(
-            state_pad_dim=32,
-            use_merged_norm_stats=False,
-            weights=[1.0],
-            datasets=[
-                LeRobotAlohaDataConfig(
-                    repo_id=(
-                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
-                        "robotwin_stamp_seal_demo_randomized"
-                    ),
-                    assets=AssetsConfig(
-                        assets_dir="/data4/casper/openpi-umi-robustness/assets/pi05_robotwin_stamp_seal_demo_randomized",
-                        asset_id="local/robotwin_stamp_seal_demo_randomized",
-                    ),
-                    adapt_to_pi=False,
-                    use_delta_joint_actions=True,
-                    repack_transforms=_transforms.Group(
-                        inputs=[
-                            _transforms.RepackTransform(
-                                {
-                                    "images": {
-                                        "cam_high": "observation.images.cam_high",
-                                        "cam_left_wrist": "observation.images.cam_left_wrist",
-                                        "cam_right_wrist": "observation.images.cam_right_wrist",
-                                    },
-                                    "state": "observation.state",
-                                    "actions": "action",
-                                    "prompt": "prompt",
-                                }
-                            )
-                        ]
-                    ),
-                    base_config=DataConfig(prompt_from_task=True),
-                )
-            ],
-        ),
-        psa=PSAConfig(
-            enabled=True,
-            pair_info_dir=(
-                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
-                "robotwin_stamp_seal_demo_randomized_within_absolute"
-            ),
-            pair_dataset_indices=(0,),
-            pairing_scope="within_dataset",
-            dtw_arm_features=(
-                DTWArmFeatureConfig(
-                    position=DTWFieldConfig("observation.left_eef_pose", 0, 3),
-                    rotation=DTWRotationFieldConfig(
-                        "observation.left_eef_pose",
-                        start=3,
-                        stop=7,
-                        representation="quaternion_wxyz",
-                    ),
-                    gripper=DTWFieldConfig("observation.left_gripper"),
-                ),
-                DTWArmFeatureConfig(
-                    position=DTWFieldConfig("observation.right_eef_pose", 0, 3),
-                    rotation=DTWRotationFieldConfig(
-                        "observation.right_eef_pose",
-                        start=3,
-                        stop=7,
-                        representation="quaternion_wxyz",
-                    ),
-                    gripper=DTWFieldConfig("observation.right_gripper"),
-                ),
-            ),
-            dtw_top_k=0,
-            dtw_candidate_pool=0,
-            dtw_distance_cutoff=0.00004,
-            dtw_distance_sharpness=150000.0,
-            temporal_window=0,
-            pair_batch_size=16,
-            alignment_weight=0.01,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
-        ),
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=0,
-            peak_lr=1e-5,
-            decay_steps=1_000,
-            decay_lr=1e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.99,
-        num_train_steps=1_000,
-        batch_size=64,
-        save_interval=500,
-        keep_period=500,
-    ),
-    TrainConfig(
-        name="pi05_robotwin_stamp_seal_demo_randomized_psa_xyz",
-        model=pi0_config.Pi0Config(
-            pi05=True,
-            action_dim=32,
-            action_horizon=16,
-            action_loss_mask=(1.0,) * 14 + (0.0,) * 18,
-        ),
-        data=MultiDataConfigFactory(
-            state_pad_dim=32,
-            use_merged_norm_stats=False,
-            weights=[1.0],
-            datasets=[
-                LeRobotAlohaDataConfig(
-                    repo_id=(
-                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
-                        "robotwin_stamp_seal_demo_randomized"
-                    ),
-                    assets=AssetsConfig(
-                        assets_dir="/data4/casper/openpi-umi-robustness/assets/pi05_robotwin_stamp_seal_demo_randomized",
-                        asset_id="local/robotwin_stamp_seal_demo_randomized",
-                    ),
-                    adapt_to_pi=False,
-                    use_delta_joint_actions=True,
-                    repack_transforms=_transforms.Group(
-                        inputs=[
-                            _transforms.RepackTransform(
-                                {
-                                    "images": {
-                                        "cam_high": "observation.images.cam_high",
-                                        "cam_left_wrist": "observation.images.cam_left_wrist",
-                                        "cam_right_wrist": "observation.images.cam_right_wrist",
-                                    },
-                                    "state": "observation.state",
-                                    "actions": "action",
-                                    "prompt": "prompt",
-                                }
-                            )
-                        ]
-                    ),
-                    base_config=DataConfig(prompt_from_task=True),
-                )
-            ],
-        ),
-        psa=PSAConfig(
-            enabled=True,
-            pair_info_dir=(
-                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
-                "robotwin_stamp_seal_demo_randomized_within_absolute_xyz"
-            ),
-            dtw_feature_blocks=("translation",),
-            pair_dataset_indices=(0,),
-            pairing_scope="within_dataset",
-            dtw_arm_features=(
-                DTWArmFeatureConfig(
-                    position=DTWFieldConfig("observation.left_eef_pose", 0, 3),
-                    rotation=DTWRotationFieldConfig(
-                        "observation.left_eef_pose",
-                        start=3,
-                        stop=7,
-                        representation="quaternion_wxyz",
-                    ),
-                    gripper=DTWFieldConfig("observation.left_gripper"),
-                ),
-                DTWArmFeatureConfig(
-                    position=DTWFieldConfig("observation.right_eef_pose", 0, 3),
-                    rotation=DTWRotationFieldConfig(
-                        "observation.right_eef_pose",
-                        start=3,
-                        stop=7,
-                        representation="quaternion_wxyz",
-                    ),
-                    gripper=DTWFieldConfig("observation.right_gripper"),
-                ),
-            ),
-            dtw_top_k=0,
-            dtw_candidate_pool=0,
-            # P5 of the 1,225 XYZ-only episode pairs (62 eligible pairs).
-            dtw_distance_cutoff=0.0002401295981890623,
-            dtw_distance_sharpness=None,
-            temporal_window=0,
-            pair_batch_size=16,
-            alignment_weight=0.1,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
-        ),
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=0,
-            peak_lr=1e-5,
-            decay_steps=1_000,
-            decay_lr=1e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.99,
-        num_train_steps=1_000,
-        batch_size=64,
-        save_interval=1_000,
-        keep_period=1_000,
-    ),
-    TrainConfig(
-        name="pi05_robotwin_stamp_seal_demo_randomized_psa_xyz_action_chunk",
-        model=pi0_config.Pi0Config(
-            pi05=True,
-            action_dim=32,
-            action_horizon=16,
-            action_loss_mask=(1.0,) * 14 + (0.0,) * 18,
-        ),
-        data=MultiDataConfigFactory(
-            state_pad_dim=32,
-            use_merged_norm_stats=False,
-            weights=[1.0],
-            datasets=[
-                LeRobotAlohaDataConfig(
-                    repo_id=(
-                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
-                        "robotwin_stamp_seal_demo_randomized"
-                    ),
-                    assets=AssetsConfig(
-                        assets_dir="/data4/casper/openpi-umi-robustness/assets/pi05_robotwin_stamp_seal_demo_randomized",
-                        asset_id="local/robotwin_stamp_seal_demo_randomized",
-                    ),
-                    adapt_to_pi=False,
-                    use_delta_joint_actions=True,
-                    repack_transforms=_transforms.Group(
-                        inputs=[
-                            _transforms.RepackTransform(
-                                {
-                                    "images": {
-                                        "cam_high": "observation.images.cam_high",
-                                        "cam_left_wrist": "observation.images.cam_left_wrist",
-                                        "cam_right_wrist": "observation.images.cam_right_wrist",
-                                    },
-                                    "state": "observation.state",
-                                    "actions": "action",
-                                    "prompt": "prompt",
-                                }
-                            )
-                        ]
-                    ),
-                    base_config=DataConfig(prompt_from_task=True),
-                )
-            ],
-        ),
-        psa=PSAConfig(
-            enabled=True,
-            pairing_mode="action_chunk",
-            pair_info_dir=(
-                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
-                "robotwin_stamp_seal_demo_randomized_within_absolute_xyz_chunk_h16"
-            ),
-            dtw_feature_blocks=("translation",),
-            pair_dataset_indices=(0,),
-            pairing_scope="within_dataset",
-            dtw_arm_features=(
-                DTWArmFeatureConfig(
-                    position=DTWFieldConfig("observation.left_eef_pose", 0, 3),
-                    rotation=DTWRotationFieldConfig(
-                        "observation.left_eef_pose",
-                        start=3,
-                        stop=7,
-                        representation="quaternion_wxyz",
-                    ),
-                    gripper=DTWFieldConfig("observation.left_gripper"),
-                ),
-                DTWArmFeatureConfig(
-                    position=DTWFieldConfig("observation.right_eef_pose", 0, 3),
-                    rotation=DTWRotationFieldConfig(
-                        "observation.right_eef_pose",
-                        start=3,
-                        stop=7,
-                        representation="quaternion_wxyz",
-                    ),
-                    gripper=DTWFieldConfig("observation.right_gripper"),
-                ),
-            ),
-            dtw_chunk_horizon=16,
-            # P0.05 is the lowest 0.05% of finite window-pair distances.
-            dtw_chunk_quantile=0.0005,
-            pair_batch_size=16,
-            alignment_weight=0.1,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
-        ),
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=0,
-            peak_lr=1e-5,
-            decay_steps=1_000,
-            decay_lr=1e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.99,
-        num_train_steps=1_000,
-        batch_size=64,
-        fsdp_devices=4,
-        save_interval=1_000,
-        keep_period=1_000,
-    ),
-    TrainConfig(
-        name="pi05_robotwin_stamp_seal_demo_randomized_psa_full_pose_action_chunk",
-        exp_name="stamp_seal_full_pose_chunk_h16_p005_fsdp4",
-        model=pi0_config.Pi0Config(
-            pi05=True,
-            action_dim=32,
-            action_horizon=16,
-            action_loss_mask=(1.0,) * 14 + (0.0,) * 18,
-        ),
-        data=MultiDataConfigFactory(
-            state_pad_dim=32,
-            use_merged_norm_stats=False,
-            weights=[1.0],
-            datasets=[
-                LeRobotAlohaDataConfig(
-                    repo_id=(
-                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
-                        "robotwin_stamp_seal_demo_randomized"
-                    ),
-                    assets=AssetsConfig(
-                        assets_dir="/data4/casper/openpi-umi-robustness/assets/pi05_robotwin_stamp_seal_demo_randomized",
-                        asset_id="local/robotwin_stamp_seal_demo_randomized",
-                    ),
-                    adapt_to_pi=False,
-                    use_delta_joint_actions=True,
-                    repack_transforms=_transforms.Group(
-                        inputs=[
-                            _transforms.RepackTransform(
-                                {
-                                    "images": {
-                                        "cam_high": "observation.images.cam_high",
-                                        "cam_left_wrist": "observation.images.cam_left_wrist",
-                                        "cam_right_wrist": "observation.images.cam_right_wrist",
-                                    },
-                                    "state": "observation.state",
-                                    "actions": "action",
-                                    "prompt": "prompt",
-                                }
-                            )
-                        ]
-                    ),
-                    base_config=DataConfig(prompt_from_task=True),
-                )
-            ],
-        ),
-        psa=PSAConfig(
-            enabled=True,
-            pairing_mode="action_chunk",
-            pair_info_dir=(
-                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
-                "robotwin_stamp_seal_demo_randomized_within_absolute_full_pose_chunk_h16"
-            ),
-            dtw_feature_blocks=("translation", "rotation", "gripper"),
-            pair_dataset_indices=(0,),
-            pairing_scope="within_dataset",
-            dtw_arm_features=(
-                DTWArmFeatureConfig(
-                    position=DTWFieldConfig("observation.left_eef_pose", 0, 3),
-                    rotation=DTWRotationFieldConfig(
-                        "observation.left_eef_pose",
-                        start=3,
-                        stop=7,
-                        representation="quaternion_wxyz",
-                    ),
-                    gripper=DTWFieldConfig("observation.left_gripper"),
-                ),
-                DTWArmFeatureConfig(
-                    position=DTWFieldConfig("observation.right_eef_pose", 0, 3),
-                    rotation=DTWRotationFieldConfig(
-                        "observation.right_eef_pose",
-                        start=3,
-                        stop=7,
-                        representation="quaternion_wxyz",
-                    ),
-                    gripper=DTWFieldConfig("observation.right_gripper"),
-                ),
-            ),
-            dtw_chunk_horizon=16,
-            # P0.05 is the lowest 0.05% of finite window-pair distances.
-            dtw_chunk_quantile=0.0005,
-            pair_batch_size=16,
-            alignment_weight=0.1,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
-        ),
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=0,
-            peak_lr=1e-5,
-            decay_steps=1_000,
-            decay_lr=1e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.99,
-        num_train_steps=1_000,
-        batch_size=64,
-        fsdp_devices=4,
-        save_interval=1_000,
-        keep_period=1_000,
-    ),
-    TrainConfig(
         name="pi05_robotwin_stamp_seal_demo_randomized_eef_psa_xyz_action_chunk_n100",
         exp_name="stamp_seal_random_random_eef_psa_xyz_chunk_n100_h16_p005_fsdp4",
         model=pi0_config.Pi0Config(
@@ -4951,6 +5153,90 @@ _CONFIGS = [
                 "robotwin_stamp_seal_demo_randomized_n100_within_absolute_xyz_chunk_h16"
             ),
             dtw_feature_blocks=("translation",),
+            pair_dataset_indices=(0,),
+            pairing_scope="within_dataset",
+            dtw_arm_features=(
+                DTWArmFeatureConfig(
+                    position=DTWFieldConfig("observation.left_eef_pose", 0, 3),
+                    rotation=DTWRotationFieldConfig(
+                        "observation.left_eef_pose",
+                        start=3,
+                        stop=7,
+                        representation="quaternion_wxyz",
+                    ),
+                    gripper=DTWFieldConfig("observation.left_gripper"),
+                ),
+                DTWArmFeatureConfig(
+                    position=DTWFieldConfig("observation.right_eef_pose", 0, 3),
+                    rotation=DTWRotationFieldConfig(
+                        "observation.right_eef_pose",
+                        start=3,
+                        stop=7,
+                        representation="quaternion_wxyz",
+                    ),
+                    gripper=DTWFieldConfig("observation.right_gripper"),
+                ),
+            ),
+            dtw_chunk_horizon=16,
+            # P0.05 is the lowest 0.05% of finite window-pair distances.
+            dtw_chunk_quantile=0.0005,
+            pair_batch_size=16,
+            alignment_weight=0.1,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=0,
+            peak_lr=1e-5,
+            decay_steps=1_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.99,
+        num_train_steps=1_000,
+        batch_size=64,
+        fsdp_devices=4,
+        save_interval=1_000,
+        keep_period=1_000,
+    ),
+    TrainConfig(
+        name="pi05_robotwin_stamp_seal_demo_randomized_eef_psa_xyz_wxyz_action_chunk_n100",
+        exp_name="stamp_seal_random_random_eef_psa_xyz_wxyz_chunk_n100_h16_p005_fsdp4",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+            action_loss_mask=(1.0,) * 16 + (0.0,) * 16,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=32,
+            use_merged_norm_stats=False,
+            datasets=[
+                LeRobotAlohaEefDataConfig(
+                    repo_id=(
+                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
+                        "robotwin_stamp_seal_demo_randomized_n100"
+                    ),
+                    assets=AssetsConfig(
+                        assets_dir=(
+                            "/data4/casper/openpi-umi-robustness/assets/"
+                            "pi05_robotwin_stamp_seal_demo_randomized_eef_bc_n100"
+                        ),
+                        asset_id="local/robotwin_stamp_seal_demo_randomized_eef_n100",
+                    ),
+                    base_config=DataConfig(prompt_from_task=True),
+                ),
+            ],
+        ),
+        psa=PSAConfig(
+            enabled=True,
+            pairing_mode="action_chunk",
+            pair_info_dir=(
+                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
+                "robotwin_stamp_seal_demo_randomized_n100_within_absolute_xyz_wxyz_chunk_h16"
+            ),
+            dtw_feature_blocks=("translation", "rotation"),
             pair_dataset_indices=(0,),
             pairing_scope="within_dataset",
             dtw_arm_features=(
@@ -5554,22 +5840,10 @@ _CONFIGS = [
             ]
         ),
         # BC 分支复用标准 MultiDataConfigFactory.weights 的逐样本隐式加权。
-        uot=UOTConfig(
-            enabled=True,
-            # 旧逻辑：只把索引 2 作为 target，其余数据集只作为 source。
-            # pair_info_path="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/elec_meta_pair_info.json.gz",
-            # target_dataset_index=2,
-            # pair_source_dataset_indices=None,
-            # 新逻辑：三个数据集两两生成无向 SQLite DTW 分片。
+        dtw=DTWConfig(
             pair_info_dir="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/elec_meta_all_pairs",
             pair_dataset_indices=None,
-            ot_batch_size=128,
-            alignment_weight=0.1,
-            entropy_reg=5e-4,
-            marginal_relaxation=1e-3,
-            temporal_window=10,
         ),
-        # === [论文 Ours/UOT] 使用服务器上实际存在的 59999 步 π0.5 权重作为联合训练初始化。 ===
         weight_loader=weight_loaders.CheckpointWeightLoader("/data2/hzl_workspace_for_pi/openpi-umi/checkpoints/pi05_umi_32d_80k_95_real_umi_batch_72_v4_elec_meta/my_experiment_20261014/59999/params"),
         lr_schedule=_optimizer.CosineDecaySchedule(
             warmup_steps=2_000,
@@ -6070,13 +6344,7 @@ _CONFIGS = [
                 ),
             ],
         ),
-        uot=UOTConfig(
-            enabled=True,
-            # 旧逻辑：索引 12 是唯一 target，并从 source 中排除 error 数据集 8。
-            # pair_info_path="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_v0_pair_info.json.gz",
-            # target_dataset_index=12,
-            # pair_source_dataset_indices=(0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11),
-            # 新逻辑：除 error 数据集 8 外，所有参与数据集都可作为锚点和配对伙伴。
+        dtw=DTWConfig(
             pair_info_dir="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_v0_all_pairs",
             pair_dataset_indices=(0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12),
             dtw_xyz_keys=("robot0_eef_pos_wrt_start", "robot1_eef_pos_wrt_start"),
@@ -6087,20 +6355,6 @@ _CONFIGS = [
             dtw_gripper_keys=("robot0_gripper_width", "robot1_gripper_width"),
             dtw_top_k=0,
             dtw_candidate_pool=0,
-            # BC 分支复用上面的 MultiDataConfigFactory.weights，数据集长度自然参与采样占比。
-            # DTW 离线配对使用 candidate-pool=0 全量比较；视觉代价保留每个同名相机的完整网格。
-            ot_batch_size=16,
-            alignment_weight=0.1,
-            # === [论文 Ours/UOT] 以下数值逐项复现官方仓库 base_config.json。 ===
-            embedding_cost_scale=0.01,
-            label_cost_scale=0.05,
-            entropy_reg=0.1,
-            marginal_relaxation=0.05,
-            diagonal_reference=True,
-            dtw_distance_cutoff=0.009,
-            dtw_distance_sharpness=1000.0,
-            # 严格使用 DTW 对齐帧，不再在 source 侧做随机时间扰动。
-            temporal_window=0,
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader(
             "/data2/hzl_workspace_for_pi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
@@ -6246,14 +6500,7 @@ _CONFIGS = [
                 ),
             ],
         ),
-        # UOT 占位配置；暂不生成或计算配对。
-        uot=UOTConfig(
-            enabled=True,
-            # 旧逻辑占位：复用了不属于本配置的单 target 索引和 pair_info，本身无法正确生效。
-            # pair_info_path="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_v0_pair_info.json.gz",
-            # target_dataset_index=12,
-            # pair_source_dataset_indices=(0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11),
-            # 新逻辑：本配置的 10 个数据集全部参与无向配对。
+        dtw=DTWConfig(
             pair_info_dir="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_tablecloth_generalization_v0_all_pairs",
             pair_dataset_indices=None,
             dtw_xyz_keys=("robot0_eef_pos_wrt_start", "robot1_eef_pos_wrt_start"),
@@ -6264,16 +6511,6 @@ _CONFIGS = [
             dtw_gripper_keys=("robot0_gripper_width", "robot1_gripper_width"),
             dtw_top_k=0,
             dtw_candidate_pool=0,
-            ot_batch_size=16,
-            alignment_weight=0.1,
-            embedding_cost_scale=0.01,
-            label_cost_scale=0.05,
-            entropy_reg=0.1,
-            marginal_relaxation=0.05,
-            diagonal_reference=True,
-            dtw_distance_cutoff=0.009,
-            dtw_distance_sharpness=1000.0,
-            temporal_window=0,
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader(
             "/data2/hzl_workspace_for_pi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
@@ -6418,7 +6655,7 @@ _CONFIGS = [
                 ),
             ],
         ),
-        # Standalone PSA pairing and loss settings; this config does not depend on UOTConfig.
+        # Standalone PSA pairing and loss settings.
         psa=PSAConfig(
             enabled=True,
             pair_info_dir="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_tablecloth_generalization_v0_all_pairs",
@@ -6615,13 +6852,7 @@ _CONFIGS = [
                 ),
             ],
         ),
-        uot=UOTConfig(
-            enabled=True,
-            # 旧逻辑：索引 5 是唯一 target，并从 source 中排除 error 数据集 8。
-            # pair_info_path="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_1025_pair_info_v2.json.gz",
-            # target_dataset_index=5,
-            # pair_source_dataset_indices=(0, 1, 2, 3, 4, 6, 7, 9, 10, 11, 12),
-            # 新逻辑：除 error 数据集 8 外，其余 12 个数据集两两无向配对。
+        dtw=DTWConfig(
             pair_info_dir="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_1025_all_pairs",
             pair_dataset_indices=(0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12),
             dtw_xyz_keys=("robot0_eef_pos_wrt_start", "robot1_eef_pos_wrt_start"),
@@ -6632,20 +6863,6 @@ _CONFIGS = [
             dtw_gripper_keys=("robot0_gripper_width", "robot1_gripper_width"),
             dtw_top_k=0,
             dtw_candidate_pool=0,
-            # BC 分支复用上面的 MultiDataConfigFactory.weights，数据集长度自然参与采样占比。
-            # DTW 离线配对使用 candidate-pool=0 全量比较；视觉代价保留每个同名相机的完整网格。
-            ot_batch_size=16,
-            alignment_weight=0.1,
-            # === [论文 Ours/UOT] 以下数值逐项复现官方仓库 base_config.json。 ===
-            embedding_cost_scale=0.01,
-            label_cost_scale=0.05,
-            entropy_reg=0.1,
-            marginal_relaxation=0.05,
-            diagonal_reference=True,
-            dtw_distance_cutoff=0.009,
-            dtw_distance_sharpness=1000.0,
-            # 严格使用 DTW 对齐帧，不再在 source 侧做随机时间扰动。
-            temporal_window=0,
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader(
             "/data2/hzl_workspace_for_pi/openpi-umi/checkpoints/pi05_umi_wbcd_v3_260522_h32/260604/59999/params"
@@ -6823,13 +7040,7 @@ _CONFIGS = [
                 ),
             ],
         ),
-        uot=UOTConfig(
-            enabled=True,
-            # 旧逻辑：索引 12 是唯一 target，并从 source 中排除 error 数据集 8。
-            # pair_info_path="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_v0_pair_info.json.gz",
-            # target_dataset_index=12,
-            # pair_source_dataset_indices=(0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11),
-            # 新逻辑：除 error 数据集 8 外，其余数据集两两无向配对。
+        dtw=DTWConfig(
             pair_info_dir="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_robustness_1027_all_pairs",
             pair_dataset_indices=(0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12),
             dtw_xyz_keys=("robot0_eef_pos_wrt_start", "robot1_eef_pos_wrt_start"),
@@ -6840,20 +7051,6 @@ _CONFIGS = [
             dtw_gripper_keys=("robot0_gripper_width", "robot1_gripper_width"),
             dtw_top_k=0,
             dtw_candidate_pool=0,
-            # BC 分支复用上面的 MultiDataConfigFactory.weights，数据集长度自然参与采样占比。
-            # DTW 离线配对使用 candidate-pool=0 全量比较；视觉代价保留每个同名相机的完整网格。
-            ot_batch_size=16,
-            alignment_weight=0.1,
-            # === [论文 Ours/UOT] 以下数值逐项复现官方仓库 base_config.json。 ===
-            embedding_cost_scale=0.01,
-            label_cost_scale=0.05,
-            entropy_reg=0.1,
-            marginal_relaxation=0.05,
-            diagonal_reference=True,
-            dtw_distance_cutoff=0.009,
-            dtw_distance_sharpness=1000.0,
-            # 严格使用 DTW 对齐帧，不再在 source 侧做随机时间扰动。
-            temporal_window=0,
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader(
             "/data2/hzl_workspace_for_pi/openpi-umi/checkpoints/pi05_umi_wbcd_v3_260522_h32/260604/59999/params"
@@ -8565,6 +8762,259 @@ _CONFIGS = [
     # RoboArena configs.
     #
     *roboarena_config.get_roboarena_configs(),
+    #
+    # RoboTwin CLASS configs.
+    #
+    TrainConfig(
+        name="pi05_robotwin_beat_block_hammer_demo_randomized_eef_class",
+        exp_name="beat_block_hammer_random_random_eef_class_h16",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+            action_loss_mask=(1.0,) * 16 + (0.0,) * 16,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=32,
+            use_merged_norm_stats=False,
+            datasets=[
+                LeRobotAlohaEefDataConfig(
+                    repo_id=(
+                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
+                        "robotwin_beat_block_hammer_demo_randomized"
+                    ),
+                    assets=AssetsConfig(
+                        assets_dir="/data4/casper/openpi-umi-robustness/assets/pi05_robotwin_beat_block_hammer_demo_randomized_eef_bc",
+                        asset_id="local/robotwin_beat_block_hammer_demo_randomized_eef",
+                    ),
+                    base_config=DataConfig(prompt_from_task=True),
+                ),
+            ],
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=0,
+            peak_lr=1e-5,
+            decay_steps=1_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.99,
+        num_train_steps=1_000,
+        batch_size=64,
+        fsdp_devices=4,
+        save_interval=1_000,
+        keep_period=1_000,
+        class_alignment=ClassAlignmentConfig(
+            batch_size=16,
+            pair_info_dir=(
+                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
+                "robotwin_beat_block_hammer_demo_randomized_within_absolute_xyz_chunk_h16"
+            ),
+        ),
+    ),
+    TrainConfig(
+        name="pi05_robotwin_click_bell_demo_randomized_eef_class",
+        exp_name="click_bell_random_random_eef_class_h16",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+            action_loss_mask=(1.0,) * 16 + (0.0,) * 16,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=32,
+            use_merged_norm_stats=False,
+            datasets=[
+                LeRobotAlohaEefDataConfig(
+                    repo_id=(
+                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
+                        "robotwin_click_bell_demo_randomized"
+                    ),
+                    assets=AssetsConfig(
+                        assets_dir="/data4/casper/openpi-umi-robustness/assets/pi05_robotwin_click_bell_demo_randomized_eef_bc",
+                        asset_id="local/robotwin_click_bell_demo_randomized_eef",
+                    ),
+                    base_config=DataConfig(prompt_from_task=True),
+                ),
+            ],
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=0,
+            peak_lr=1e-5,
+            decay_steps=1_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.99,
+        num_train_steps=1_000,
+        batch_size=64,
+        fsdp_devices=4,
+        save_interval=1_000,
+        keep_period=1_000,
+        class_alignment=ClassAlignmentConfig(
+            batch_size=16,
+            pair_info_dir=(
+                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
+                "robotwin_click_bell_demo_randomized_within_absolute_xyz_chunk_h16"
+            ),
+        ),
+    ),
+    TrainConfig(
+        name="pi05_robotwin_hanging_mug_demo_randomized_eef_class",
+        exp_name="hanging_mug_random_random_eef_class_h16",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+            action_loss_mask=(1.0,) * 16 + (0.0,) * 16,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=32,
+            use_merged_norm_stats=False,
+            datasets=[
+                LeRobotAlohaEefDataConfig(
+                    repo_id=(
+                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
+                        "robotwin_hanging_mug_demo_randomized"
+                    ),
+                    assets=AssetsConfig(
+                        assets_dir="/data4/casper/openpi-umi-robustness/assets/pi05_robotwin_hanging_mug_demo_randomized_eef",
+                        asset_id="local/robotwin_hanging_mug_demo_randomized_eef",
+                    ),
+                    base_config=DataConfig(prompt_from_task=True),
+                ),
+            ],
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=0,
+            peak_lr=1e-5,
+            decay_steps=2_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.99,
+        num_train_steps=2_000,
+        batch_size=64,
+        fsdp_devices=4,
+        save_interval=1_000,
+        keep_period=1_000,
+        class_alignment=ClassAlignmentConfig(
+            batch_size=16,
+            pair_info_dir=(
+                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
+                "robotwin_hanging_mug_demo_randomized_within_absolute_xyz_chunk_h16"
+            ),
+        ),
+    ),
+    TrainConfig(
+        name="pi05_robotwin_place_container_plate_demo_randomized_eef_class",
+        exp_name="place_container_plate_random_random_eef_class_h16",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+            action_loss_mask=(1.0,) * 16 + (0.0,) * 16,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=32,
+            use_merged_norm_stats=False,
+            weights=[1.0],
+            datasets=[
+                LeRobotAlohaEefDataConfig(
+                    repo_id=(
+                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
+                        "robotwin_place_container_plate_demo_randomized"
+                    ),
+                    assets=AssetsConfig(
+                        assets_dir="/data4/casper/openpi-umi-robustness/assets/pi05_robotwin_place_container_plate_demo_randomized_eef_bc",
+                        asset_id="local/robotwin_place_container_plate_demo_randomized_eef",
+                    ),
+                    base_config=DataConfig(prompt_from_task=True),
+                ),
+            ],
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=0,
+            peak_lr=1e-5,
+            decay_steps=1_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.99,
+        num_train_steps=1_000,
+        batch_size=64,
+        save_interval=1_000,
+        keep_period=1_000,
+        class_alignment=ClassAlignmentConfig(
+            batch_size=16,
+            pair_info_dir=(
+                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
+                "robotwin_place_container_plate_demo_randomized_within_absolute_xyz_chunk_h16"
+            ),
+        ),
+    ),
+    TrainConfig(
+        name="pi05_robotwin_stamp_seal_demo_randomized_eef_class_n100",
+        exp_name="stamp_seal_random_random_eef_class_n100_h16_fsdp4",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=16,
+            action_loss_mask=(1.0,) * 16 + (0.0,) * 16,
+        ),
+        data=MultiDataConfigFactory(
+            state_pad_dim=32,
+            use_merged_norm_stats=False,
+            datasets=[
+                LeRobotAlohaEefDataConfig(
+                    repo_id=(
+                        "/data4/casper/openpi-umi-robustness/datasets/lerobot/local/"
+                        "robotwin_stamp_seal_demo_randomized_n100"
+                    ),
+                    assets=AssetsConfig(
+                        assets_dir="/data4/casper/openpi-umi-robustness/assets/pi05_robotwin_stamp_seal_demo_randomized_eef_bc_n100",
+                        asset_id="local/robotwin_stamp_seal_demo_randomized_eef_n100",
+                    ),
+                    base_config=DataConfig(prompt_from_task=True),
+                ),
+            ],
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/data4/ray/projects/openpi-umi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=0,
+            peak_lr=1e-5,
+            decay_steps=1_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.99,
+        num_train_steps=1_000,
+        batch_size=64,
+        fsdp_devices=4,
+        save_interval=1_000,
+        keep_period=1_000,
+        class_alignment=ClassAlignmentConfig(
+            batch_size=16,
+            pair_info_dir=(
+                "/data4/casper/openpi-umi-robustness/artifacts/dtw/"
+                "robotwin_stamp_seal_demo_randomized_n100_within_absolute_xyz_chunk_h16"
+            ),
+        ),
+    ),
 ]
 
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
@@ -8572,8 +9022,13 @@ if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
 _CONFIGS_DICT = {config.name: config for config in _CONFIGS}
 
 
-def cli() -> TrainConfig:
-    return tyro.extras.overridable_config_cli({k: (k, v) for k, v in _CONFIGS_DICT.items()})
+def cli(*, class_only: bool = False) -> TrainConfig:
+    configs = {
+        name: (name, config)
+        for name, config in _CONFIGS_DICT.items()
+        if not class_only or config.class_alignment is not None
+    }
+    return tyro.extras.overridable_config_cli(configs)
 
 
 def get_config(config_name: str) -> TrainConfig:

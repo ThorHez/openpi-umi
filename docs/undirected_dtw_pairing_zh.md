@@ -1,19 +1,8 @@
-# 无向 DTW 分片配对与 UOT 训练指南
+# 无向 DTW 分片配对指南
 
-本文档说明 `openpi-umi-robustness` 的无向 DTW 配对如何生成、如何进入 UOT 训练，以及如何从旧的单 target 配置迁移。
+## 1. 配对范围
 
-## 1. 旧逻辑与新逻辑
-
-旧逻辑在一个配对文件中固定一个 target 数据集：
-
-```python
-# pair_info_path = ".../pair_info.json.gz"
-# target_dataset_index = 5
-# pair_source_dataset_indices = (0, 1, 2, 3, 4, 6)
-```
-
-所有 UOT 锚点帧都来自索引 5，其他数据集只能提供 source 轨迹。
-
+配置声明哪些数据集参与配对：
 新逻辑只声明哪些数据集参与配对：
 
 ```python
@@ -37,11 +26,10 @@ DTW 读取每条 episode 的当前帧状态。默认使用末端 XYZ、旋转和
 四元数（wxyz）和 6D 旋转都会转换为旋转矩阵。候选筛选和 DTW 使用同一组特征。
 DTW 对每个所选块计算按维度归一化的平方 L2 距离，再对所选块取平均。
 
-在 `src/openpi/training/config.py` 对应训练配置的 `psa=PSAConfig(...)` 或 `uot=UOTConfig(...)` 中设置 `dtw_feature_blocks`。
+在 `src/openpi/training/config.py` 对应训练配置的 `psa=PSAConfig(...)` 或 `dtw=DTWConfig(...)` 中设置 `dtw_feature_blocks`。
 可选块为 `translation`、`rotation`、`gripper`，可选任意非空组合。
 例如，`dtw_feature_blocks=("translation",)` 只用各臂末端 XYZ。
 `dtw_arm_features` 定义每只手的列和切片，旧配置可使用 `dtw_xyz_keys` 等独立列参数。
-这个开关只控制离线配对。UOT 训练的标签代价仍使用三个块。
 
 RoboTwin PSA 配置按配对特征分开。原配置使用 XYZ、四元数和夹爪，XYZ 配置使用独立的 `*_xyz` 配对目录。
 
@@ -193,44 +181,20 @@ uv run scripts/precompute_dtw_pairs.py \
 4. 选择一条伙伴 episode；
 5. 从 SQLite 随机读取该 episode pair 的双向 DTW 映射；
 6. 根据锚点在 left 还是 right 一侧，使用 `left_to_right` 或 `right_to_left`；
-7. 读取对齐的两个 OpenPI observation 和当前状态标签。
+7. 读取两个对齐帧的观测和动作序列。
 
-为了兼容现有 `train_uot.py`，返回字段仍命名为：
+配对返回以下字段：
 
 ```text
 source       = DTW 对齐伙伴帧
 target       = 当前展平锚点帧
-source_label = 伙伴帧当前 SE(3)+gripper
-target_label = 锚点帧当前 SE(3)+gripper
 ```
 
 `source`/`target` 只是接口名称，不再表示固定数据域。同一数据集的帧既能作为锚点，也能成为其他数据集锚点的配对伙伴。
 
-## 9. 开始训练
+## 9. 开始 PSA 训练
 
-所有 manifest 中声明的分片必须存在，否则 loader 会立即报错，避免静默漏掉数据集对。
-
-生成完成后，使用原 UOT 训练入口：
-
-```bash
-uv run scripts/train_uot.py openpi_robustness_1025 \
-  --exp-name your_experiment_name
-```
-
-每个训练 step 仍然读取：
-
-```text
-一个 BC batch：observation + 32 步 action chunk
-一个 UOT batch：任意两个参与数据集之间的 DTW 对齐帧
-```
-
-总损失保持不变：
-
-```text
-L_total = L_BC + alignment_weight * L_UOT
-```
-
-BC action sequence、UOT/Sinkhorn 数学实现、优化器和 checkpoint 格式都没有改变。
+配对分片齐备后，使用 `scripts/train_psa.py` 和相应的 PSA 配置。tablecloth 示例见 [PSA 训练指南](psa_last_kv_training_zh.md)。
 
 ## 10. 常见错误
 

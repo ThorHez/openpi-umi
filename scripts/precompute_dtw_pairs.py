@@ -136,7 +136,7 @@ def _dtw(left: dict[str, np.ndarray], right: dict[str, np.ndarray]) -> tuple[flo
 
 
 def _trajectory_descriptor(state: dict[str, np.ndarray], points: int = 16) -> np.ndarray:
-    """仅用于超大轨迹库的候选预筛；不参与最终 DTW 距离或 UOT 损失。"""
+    """仅用于超大轨迹库的候选预筛；不参与最终 DTW 距离。"""
     length = len(next(iter(state.values())))
     sample_times = np.linspace(0, length - 1, points)
     left = np.floor(sample_times).astype(int)
@@ -154,13 +154,9 @@ def _pairing_parameters_from_config(config_name: str) -> dict[str, Any]:
     from openpi.training import config as training_config
 
     train_config = training_config.get_config(config_name)
-    pairing_config = (
-        train_config.psa
-        if train_config.psa is not None and train_config.psa.enabled
-        else train_config.uot
-    )
+    pairing_config = train_config.psa if train_config.psa is not None and train_config.psa.enabled else train_config.dtw
     if pairing_config is None:
-        raise ValueError(f"Config {config_name!r} has neither an enabled PSAConfig nor a UOTConfig")
+        raise ValueError(f"Config {config_name!r} has neither an enabled PSAConfig nor a DTWConfig")
     datasets = getattr(train_config.data, "datasets", None)
     if not datasets:
         raise ValueError(f"Config {config_name!r} does not define a multi-dataset data config")
@@ -377,7 +373,7 @@ def _parse_pair_filters(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Precompute undirected DTW shards for UOT/PSA co-training")
+    parser = argparse.ArgumentParser(description="Precompute undirected episode DTW shards")
     parser.add_argument("--config-name", help="从已注册训练配置读取无向配对参数")
     parser.add_argument("--dataset", action="append", help="手动指定参与配对的数据集路径；可重复传入")
     parser.add_argument("--output-dir", help="输出 manifest.json 和无向分片的目录")
@@ -442,7 +438,7 @@ def main() -> None:
     if pairing_scope == "cross_dataset" and len(dataset_entries) < 2:
         parser.error("cross_dataset pairing requires at least two datasets")
     if not output_dir_arg:
-        parser.error("--output-dir is required, or configure uot.pair_info_dir")
+        parser.error("--output-dir is required, or set psa.pair_info_dir or dtw.pair_info_dir")
 
     dataset_entries = sorted(dataset_entries)
     dataset_indices = [index for index, _ in dataset_entries]

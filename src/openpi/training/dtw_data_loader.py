@@ -1,8 +1,4 @@
-"""论文 Ours/UOT 的跨场景联合数据加载器。
-
-BC 分支保持标准多数据集 loader。UOT 分支将所有参与数据集的帧作为锚点，从无向 DTW
-数据集对分片中选择轨迹候选，并读取 DTW 对齐的另一个数据集帧。
-"""
+"""Read paired observations and action chunks from undirected episode DTW shards."""
 
 # ruff: noqa: RUF002, RUF003
 
@@ -15,17 +11,9 @@ from pathlib import Path
 import sqlite3
 import zlib
 
-import jax
-import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
 import torch
 
-import openpi.models.model as _model
 import openpi.training.config as _config
-import openpi.training.data_loader as _data_loader
-from openpi.training.dtw_features import arm_features_from_manifest
-from openpi.training.dtw_features import build_state_labels
-from openpi.training.multi_data_loader import MultiDataLoaderImpl
-from openpi.training.multi_data_loader import create_multi_data_loader
 
 
 def _canonical(path: str) -> str:
@@ -50,7 +38,6 @@ class DTWPairedDataset(torch.utils.data.Dataset):
         distance_cutoff: float,
         distance_sharpness: float | None,
         temporal_window: int,
-        include_labels: bool = True,
     ):
         self._pair_info_dir = Path(pair_info_dir)
         self._manifest = _read_json(self._pair_info_dir / "manifest.json")
@@ -64,7 +51,6 @@ class DTWPairedDataset(torch.utils.data.Dataset):
         self._distance_cutoff = distance_cutoff
         self._distance_sharpness = distance_sharpness
         self._temporal_window = temporal_window
-        self._include_labels = include_labels
         self._shard_specs = self._manifest["shards"]
         self._connections: OrderedDict[int, sqlite3.Connection] = OrderedDict()
         self._max_open_shards = 8
@@ -84,17 +70,6 @@ class DTWPairedDataset(torch.utils.data.Dataset):
                     f"manifest={dataset_metadata['dataset_index']}, config={config_index}, repo={repo}"
                 )
             self._dataset_metadata[config_index] = dataset_metadata
-
-        self._labels = {}
-        if include_labels:
-            arm_features = arm_features_from_manifest(self._manifest)
-            for dataset_index in self._dataset_metadata:
-                data_config = data_configs[dataset_index]
-                raw_dataset = lerobot_dataset.LeRobotDataset(data_config.repo_id)
-                labels = build_state_labels(raw_dataset, arm_features)
-                self._labels[dataset_index] = {
-                    name: torch.from_numpy(values).share_memory_() for name, values in labels.items()
-                }
 
         # 只把轻量的 episode-pair 索引放入内存；双向时间映射在 __getitem__ 中从 SQLite 分片随机读取。
         self._candidates_by_episode: dict[tuple[int, int], list[tuple[int, int, bool, float]]] = {}
@@ -214,84 +189,7 @@ class DTWPairedDataset(torch.utils.data.Dataset):
             offset = int(torch.randint(-self._temporal_window, self._temporal_window + 1, (1,)).item())
             partner_t = min(max(partner_t + offset, 0), len(partner_episode["indices"]) - 1)
 
-        # 为兼容现有 train_uot.py，对齐伙伴命名为 source，当前展平帧命名为 target。
+        # 对齐伙伴命名为 source，当前锚点帧命名为 target。
         source_sample = self._datasets[partner_dataset_index][partner_episode["indices"][partner_t]]
         target_sample = self._datasets[anchor_dataset_index][anchor_episode["indices"][anchor_t]]
-        sample = {
-            "source": source_sample,
-            "target": target_sample,
-        }
-        if self._include_labels:
-            sample["source_label"] = {
-                name: values[partner_episode["indices"][partner_t]]
-                for name, values in self._labels[partner_dataset_index].items()
-            }
-            sample["target_label"] = {
-                name: values[anchor_episode["indices"][anchor_t]]
-                for name, values in self._labels[anchor_dataset_index].items()
-            }
-        return sample
-
-
-class OTDataLoader:
-    """将成对字典批次转换为训练步所需的 Observation 与状态标签。"""
-
-    def __init__(self, torch_loader: _data_loader.TorchDataLoader):
-        self._torch_loader = torch_loader
-
-    def __iter__(self):
-        for batch in self._torch_loader:
-            yield (
-                _model.Observation.from_dict(batch["source"]),
-                _model.Observation.from_dict(batch["target"]),
-                batch["source_label"],
-                batch["target_label"],
-            )
-
-
-def create_uot_loaders(
-    config: _config.TrainConfig,
-    *,
-    sharding: jax.sharding.Sharding,
-) -> tuple[MultiDataLoaderImpl, OTDataLoader]:
-    """一次构建共享 transforms/norm-stats 的 BC 与 UOT 两条数据流。"""
-    if config.uot is None or not config.uot.enabled:
-        raise ValueError("The selected config does not enable UOT")
-    if not isinstance(config.data, _config.MultiDataConfigFactory):
-        raise TypeError("UOT co-training requires MultiDataConfigFactory")
-    if config.uot.ot_batch_size % jax.device_count() != 0:
-        raise ValueError("uot.ot_batch_size must be divisible by the number of JAX devices")
-
-    data_configs = config.data.create_all(config.assets_dirs, config.model)
-    weights = config.data.weights
-    data_configs_and_weights = [
-        (data_config, weights[index] if weights and index < len(weights) else 1.0)
-        for index, data_config in enumerate(data_configs)
-    ]
-    bc_loader = create_multi_data_loader(
-        config,
-        data_configs_and_weights,
-        sharding=sharding,
-        shuffle=True,
-    )
-    datasets = []
-    for data_config in data_configs:
-        dataset = _data_loader.create_torch_dataset(data_config, config.model.action_horizon, config.model)
-        datasets.append(_data_loader.transform_dataset(dataset, data_config))
-    paired_dataset = DTWPairedDataset(
-        datasets,
-        data_configs,
-        config.uot.pair_info_dir,
-        distance_cutoff=config.uot.dtw_distance_cutoff,
-        distance_sharpness=config.uot.dtw_distance_sharpness,
-        temporal_window=config.uot.temporal_window,
-    )
-    torch_loader = _data_loader.TorchDataLoader(
-        paired_dataset,
-        local_batch_size=config.uot.ot_batch_size // jax.process_count(),
-        sharding=sharding,
-        shuffle=True,
-        num_workers=config.num_workers,
-        seed=config.seed + 1,
-    )
-    return bc_loader, OTDataLoader(torch_loader)
+        return {"source": source_sample, "target": target_sample}

@@ -142,7 +142,7 @@ def test_registered_psa_config_is_standalone():
     config = _training_config.get_config("openpi_tablecloth_generalization_v0_psa_last_kv")
     base = _training_config.get_config("openpi_tablecloth_generalization_v0")
 
-    assert config.uot is None
+    assert config.dtw is None
     assert config.psa is not None and config.psa.enabled
     assert len(config.data.datasets) == 10
     assert config.data.weights == [1.0] * 10
