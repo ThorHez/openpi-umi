@@ -3007,7 +3007,7 @@ class PSAConfig:
     dtw_chunk_horizon: int = 16
     dtw_chunk_quantile: float = 0.05
     # Representation used by the PSA objective.
-    latent_source: Literal["last_kv", "siglip"] = "last_kv"
+    latent_source: Literal["last_kv", "siglip"] = "siglip"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -6660,6 +6660,7 @@ _CONFIGS = [
         # Standalone PSA pairing and loss settings.
         psa=PSAConfig(
             enabled=True,
+            latent_source="last_kv",
             pair_info_dir="/data2/hzl_workspace_for_pi/openpi-umi-robustness/artifacts/dtw/openpi_tablecloth_generalization_v0_all_pairs",
             pair_dataset_indices=None,
             dtw_xyz_keys=("robot0_eef_pos_wrt_start", "robot1_eef_pos_wrt_start"),
