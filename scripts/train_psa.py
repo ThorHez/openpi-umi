@@ -97,6 +97,7 @@ def train_step(
             target_observation,
             target_actions,
             train=True,
+            latent_source=config.psa.latent_source,
         )
         total_loss = bc_loss + config.psa.alignment_weight * psa_surrogate
         return total_loss, {"bc_loss": bc_loss, "psa_surrogate": psa_surrogate, **psa_metrics}
@@ -181,6 +182,7 @@ def observe_bc_psa_grad_ratio(
             target_observation,
             target_actions,
             train=True,
+            latent_source=config.psa.latent_source,
         )
         return bc_loss + weight * psa_surrogate
 
@@ -193,6 +195,7 @@ def observe_bc_psa_grad_ratio(
             target_observation,
             target_actions,
             train=True,
+            latent_source=config.psa.latent_source,
         )
         return weight * psa_surrogate
 
@@ -214,11 +217,13 @@ def observe_bc_psa_grad_ratio(
 
 def main(config: _config.TrainConfig) -> None:
     init_logging()
-    logging.info("Running last-layer prefix-KV PSA co-training on: %s", platform.node())
     if config.psa is None or not config.psa.enabled:
         raise ValueError("Use a TrainConfig whose psa.enabled is true")
-    if config.psa.kv_layer != -1 or config.psa.token_scope != "image":
-        raise ValueError("The initial PSA implementation supports only the last image-prefix KV layer")
+    logging.info("Running PSA co-training with latent_source=%s on %s", config.psa.latent_source, platform.node())
+    if config.psa.token_scope != "image":
+        raise ValueError("PSA supports only image tokens")
+    if config.psa.latent_source == "last_kv" and config.psa.kv_layer != -1:
+        raise ValueError("KV alignment supports only the last image-prefix KV layer")
     if config.batch_size % jax.device_count() != 0:
         raise ValueError("batch_size must be divisible by the number of JAX devices")
     jax.config.update("jax_compilation_cache_dir", os.environ["JAX_COMPILATION_CACHE_DIR"])

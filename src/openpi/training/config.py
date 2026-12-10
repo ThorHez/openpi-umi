@@ -2978,7 +2978,7 @@ class DTWConfig:
 
 @dataclasses.dataclass(frozen=True)
 class PSAConfig:
-    """Standalone last-layer image-prefix KV policy-sensitive alignment settings."""
+    """Standalone DTW-paired policy-sensitive alignment settings."""
 
     enabled: bool = False
     pair_info_dir: str = ""
@@ -3006,6 +3006,8 @@ class PSAConfig:
     pairing_mode: Literal["episode", "action_chunk"] = "episode"
     dtw_chunk_horizon: int = 16
     dtw_chunk_quantile: float = 0.05
+    # Representation used by the PSA objective.
+    latent_source: Literal["last_kv", "siglip"] = "last_kv"
 
 
 @dataclasses.dataclass(frozen=True)

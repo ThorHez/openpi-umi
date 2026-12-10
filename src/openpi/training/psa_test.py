@@ -3,6 +3,7 @@ import dataclasses
 from flax import nnx
 import jax
 import jax.numpy as jnp
+import pytest
 
 from openpi.models import model as _model
 from openpi.models import pi0_config
@@ -60,7 +61,8 @@ def test_cached_suffix_velocity_matches_joint_forward():
     assert jnp.allclose(joint_velocity, cached_velocity, atol=2e-3, rtol=2e-3)
 
 
-def test_identical_pair_has_zero_psa_direction():
+@pytest.mark.parametrize("latent_source", ["last_kv", "siglip"])
+def test_identical_pair_has_zero_psa_direction(latent_source):
     config = _dummy_config()
     model = config.create(jax.random.key(2))
     observation = config.fake_obs(1)
@@ -74,18 +76,36 @@ def test_identical_pair_has_zero_psa_direction():
         observation,
         actions,
         train=False,
+        latent_source=latent_source,
     )
 
     assert jnp.isclose(surrogate, 0.0, atol=1e-6)
     assert jnp.isclose(metrics["psa_true_energy"], 0.0, atol=1e-6)
-    assert jnp.isclose(metrics["psa_dk_rms"], 0.0, atol=1e-6)
-    assert jnp.isclose(metrics["psa_dv_rms"], 0.0, atol=1e-6)
+    if latent_source == "siglip":
+        assert jnp.isclose(metrics["psa_dz_rms"], 0.0, atol=1e-6)
+    else:
+        assert jnp.isclose(metrics["psa_dk_rms"], 0.0, atol=1e-6)
+        assert jnp.isclose(metrics["psa_dv_rms"], 0.0, atol=1e-6)
 
 
-def test_psa_surrogate_outer_parameter_gradient_is_finite():
+@pytest.mark.parametrize("latent_source", ["last_kv", "siglip"])
+def test_psa_surrogate_outer_parameter_gradient_is_finite(latent_source):
     """The stopped JVP+VJP metric must not request second derivatives."""
     config = _dummy_config()
     model = config.create(jax.random.key(4))
+    if latent_source == "siglip":
+        # The fresh SigLIP projection is zero-initialized. Give it a signal like a loaded checkpoint.
+        vision_params = nnx.state(model.PaliGemma.img, nnx.Param)
+        kernel = vision_params["head"]["kernel"]
+        kernel.value = jax.random.normal(jax.random.key(6), kernel.value.shape, kernel.value.dtype)
+        kernel.value = kernel.value / kernel.value.shape[0] ** 0.5
+        nnx.update(model.PaliGemma.img, vision_params)
+        # Fresh pi0.5 attention gates are also zero, so enable action attention to the prefix.
+        llm_params = nnx.state(model.PaliGemma.llm, nnx.Param)
+        modulation = llm_params["layers"]["pre_attention_norm_1"]["Dense_0"]["bias"]
+        gate_start = 2 * (modulation.value.shape[-1] // 3)
+        modulation.value = modulation.value.at[..., gate_start:].set(0.5)
+        nnx.update(model.PaliGemma.llm, llm_params)
     source_observation = config.fake_obs(1)
     target_observation = config.fake_obs(1)
     first_image_key = next(key for key in _model.IMAGE_KEYS if key in target_observation.images)
@@ -104,6 +124,7 @@ def test_psa_surrogate_outer_parameter_gradient_is_finite():
             target_observation,
             target_actions,
             train=False,
+            latent_source=latent_source,
         )
         return surrogate
 
@@ -114,6 +135,12 @@ def test_psa_surrogate_outer_parameter_gradient_is_finite():
     assert jnp.isfinite(loss)
     assert gradient_leaves
     assert all(jnp.all(jnp.isfinite(leaf)) for leaf in gradient_leaves)
+    if latent_source == "siglip":
+        vision_gradients = jax.tree.leaves(gradients["PaliGemma"]["img"])
+        assert any(jnp.any(leaf != 0) for leaf in vision_gradients)
+        for path, leaf in jax.tree.leaves_with_path(gradients):
+            if path[:2] != (jax.tree_util.DictKey("PaliGemma"), jax.tree_util.DictKey("img")):
+                assert jnp.all(leaf == 0), path
 
 
 def test_frozen_metric_surrogate_has_expected_first_order_gradient():
@@ -143,7 +170,9 @@ def test_registered_psa_config_is_standalone():
     base = _training_config.get_config("openpi_tablecloth_generalization_v0")
 
     assert config.dtw is None
-    assert config.psa is not None and config.psa.enabled
+    assert config.psa is not None
+    assert config.psa.enabled
+    assert config.psa.latent_source == "last_kv"
     assert len(config.data.datasets) == 10
     assert config.data.weights == [1.0] * 10
     assert [dataset.repo_id for dataset in config.data.datasets] == [dataset.repo_id for dataset in base.data.datasets]

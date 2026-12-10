@@ -212,6 +212,20 @@ class Pi0(_model.BaseModel):
         state used by pi0.5, follow those image positions.
         """
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        kv_cache = self.prefix_cache_from_embeddings(prefix_tokens, prefix_mask, prefix_ar_mask)
+        prompt_token_count = 0
+        if observation.tokenized_prompt is not None:
+            prompt_token_count = observation.tokenized_prompt.shape[1]
+        image_token_count = prefix_tokens.shape[1] - prompt_token_count
+        return kv_cache, prefix_mask, image_token_count
+
+    def prefix_cache_from_embeddings(
+        self,
+        prefix_tokens: at.Float[at.Array, "b p emb"],
+        prefix_mask: at.Bool[at.Array, "b p"],
+        prefix_ar_mask: at.Bool[at.Array, " p"],
+    ) -> _gemma.KVCache:
+        """Build the per-layer prefix cache from already embedded tokens."""
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, kv_cache = self.PaliGemma.llm(
@@ -219,11 +233,7 @@ class Pi0(_model.BaseModel):
             mask=prefix_attn_mask,
             positions=positions,
         )
-        prompt_token_count = 0
-        if observation.tokenized_prompt is not None:
-            prompt_token_count = observation.tokenized_prompt.shape[1]
-        image_token_count = prefix_tokens.shape[1] - prompt_token_count
-        return kv_cache, prefix_mask, image_token_count
+        return kv_cache
 
     def velocity_from_prefix_cache(
         self,

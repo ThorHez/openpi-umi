@@ -1,14 +1,14 @@
-"""Policy-sensitive alignment on the last-layer image prefix KV cache.
+"""Policy-sensitive alignment on last-layer image KV or SigLIP tokens.
 
-The DTW loader supplies paired observations. This module treats the final
-joint-attention layer's image-prefix K/V tensors as the policy interface and
-uses JVP+VJP to construct a frozen-metric gradient without explicit Jacobians
-or second derivatives through the metric.
+Uses JVP+VJP to construct a frozen-metric gradient for DTW-paired observations
+without explicit Jacobians or second derivatives through the metric.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
+import math
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
@@ -16,6 +16,8 @@ import jax.numpy as jnp
 import openpi.models.model as _model
 
 KVPair = tuple[jax.Array, jax.Array]
+Latent = KVPair | jax.Array
+LatentSource = Literal["last_kv", "siglip"]
 
 
 def _stop_tree(tree):
@@ -41,19 +43,22 @@ def _replace_last_image_kv(prefix_cache, image_kv: KVPair) -> tuple[jax.Array, j
 
 
 def _masked_latent_delta(
-    source_kv: KVPair,
-    target_kv: KVPair,
-    source_prefix_mask: jax.Array,
-    target_prefix_mask: jax.Array,
-) -> tuple[KVPair, jax.Array]:
-    image_token_count = source_kv[0].shape[1]
-    image_mask = jnp.logical_and(
-        source_prefix_mask[:, :image_token_count],
-        target_prefix_mask[:, :image_token_count],
-    )
-    broadcast_mask = image_mask[:, :, None, None]
-    delta = jax.tree.map(lambda source, target: (source - target) * broadcast_mask, source_kv, target_kv)
-    return delta, broadcast_mask
+    source: Latent,
+    target: Latent,
+    source_image_mask: jax.Array,
+    target_image_mask: jax.Array,
+) -> tuple[Latent, jax.Array]:
+    if source_image_mask.shape[1] != target_image_mask.shape[1]:
+        raise ValueError(
+            f"Paired image token counts differ: {source_image_mask.shape[1]} != {target_image_mask.shape[1]}"
+        )
+    image_mask = jnp.logical_and(source_image_mask, target_image_mask)
+
+    def masked_difference(source_value: jax.Array, target_value: jax.Array) -> jax.Array:
+        broadcast_mask = image_mask.reshape(image_mask.shape + (1,) * (source_value.ndim - 2))
+        return (source_value - target_value) * broadcast_mask
+
+    return jax.tree.map(masked_difference, source, target), image_mask
 
 
 def _action_metric(
@@ -78,13 +83,13 @@ def _action_metric(
     return weighted_tangent, energy
 
 
-def _tree_inner_product_per_sample(left: KVPair, right: KVPair) -> jax.Array:
-    products = [jnp.sum(x * y, axis=tuple(range(1, x.ndim))) for x, y in zip(left, right, strict=True)]
-    return sum(products)
+def _tree_inner_product_per_sample(left: Latent, right: Latent) -> jax.Array:
+    products = jax.tree.map(lambda x, y: jnp.sum(x * y, axis=tuple(range(1, x.ndim))), left, right)
+    return sum(jax.tree.leaves(products))
 
 
 def _masked_rms(value: jax.Array, mask: jax.Array) -> jax.Array:
-    broadcast_count = value.shape[-2] * value.shape[-1]
+    broadcast_count = math.prod(value.shape[2:])
     denominator = jnp.maximum(jnp.sum(mask) * broadcast_count, 1.0)
     return jnp.sqrt(jnp.sum(jnp.square(value)) / denominator)
 
@@ -105,17 +110,46 @@ def _sample_paired_flow_states(
 
 
 def _endpoint_metric(
-    function: Callable[[KVPair], jax.Array],
-    latent: KVPair,
-    direction: KVPair,
+    function: Callable[[Latent], jax.Array],
+    latent: Latent,
+    direction: Latent,
     model,
     observation: _model.Observation,
-) -> tuple[jax.Array, KVPair, jax.Array]:
+) -> tuple[jax.Array, Latent, jax.Array]:
     _, tangent_velocity = jax.jvp(function, (latent,), (direction,))
     weighted_tangent, energy = _action_metric(model, observation, tangent_velocity)
     _, pullback = jax.vjp(function, latent)
     metric_direction = pullback(weighted_tangent)[0]
     return tangent_velocity, metric_direction, energy
+
+
+def _psa_endpoint(model, observation, noisy_actions, flow_time, latent_source: LatentSource):
+    if latent_source == "siglip":
+        prefix_tokens, prefix_mask, prefix_ar_mask = model.embed_prefix(observation)
+        prompt = observation.tokenized_prompt
+        prompt_token_count = 0 if prompt is None else prompt.shape[1]
+        image_token_count = prefix_tokens.shape[1] - prompt_token_count
+        latent = prefix_tokens[:, :image_token_count]
+        text_tokens = _stop_tree(prefix_tokens[:, image_token_count:])
+
+        def cache_from_latent(image_tokens: jax.Array):
+            tokens = jnp.concatenate((image_tokens, text_tokens), axis=1)
+            return model.prefix_cache_from_embeddings(tokens, prefix_mask, prefix_ar_mask)
+
+    else:
+        prefix_cache, prefix_mask, image_token_count = model.encode_prefix_cache(observation)
+        latent = _last_image_kv(prefix_cache, image_token_count)
+        fixed_cache = _stop_tree(prefix_cache)
+
+        def cache_from_latent(image_kv: KVPair):
+            return _replace_last_image_kv(fixed_cache, image_kv)
+
+    def velocity_from_latent(latent_value: Latent) -> jax.Array:
+        return model.velocity_from_prefix_cache(
+            observation, noisy_actions, flow_time, prefix_mask, cache_from_latent(latent_value)
+        )
+
+    return latent, prefix_mask[:, :image_token_count], velocity_from_latent
 
 
 def compute_psa_alignment_loss(
@@ -127,10 +161,19 @@ def compute_psa_alignment_loss(
     target_actions: jax.Array,
     *,
     train: bool,
+    latent_source: LatentSource = "last_kv",
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Compute the masked frozen-metric surrogate for a DTW paired batch."""
-    if not hasattr(model, "encode_prefix_cache") or not hasattr(model, "velocity_from_prefix_cache"):
+    if latent_source not in ("last_kv", "siglip"):
+        raise ValueError(f"Unknown PSA latent source: {latent_source!r}")
+    if not hasattr(model, "velocity_from_prefix_cache"):
         raise TypeError("PSA requires a Pi0 model exposing cached prefix/suffix helpers")
+    if latent_source == "last_kv" and not hasattr(model, "encode_prefix_cache"):
+        raise TypeError("Last-KV PSA requires a Pi0 model exposing encode_prefix_cache")
+    if latent_source == "siglip" and not all(
+        hasattr(model, method) for method in ("embed_prefix", "prefix_cache_from_embeddings")
+    ):
+        raise TypeError("SigLIP PSA requires a Pi0 model exposing prefix embedding and cache helpers")
     if source_actions.shape != target_actions.shape:
         raise ValueError(f"Paired action shapes differ: {source_actions.shape} != {target_actions.shape}")
 
@@ -143,56 +186,25 @@ def compute_psa_alignment_loss(
         target_actions,
     )
 
-    source_cache, source_prefix_mask, source_image_tokens = model.encode_prefix_cache(source_observation)
-    target_cache, target_prefix_mask, target_image_tokens = model.encode_prefix_cache(target_observation)
-    if source_image_tokens != target_image_tokens:
-        raise ValueError(f"Paired image token counts differ: {source_image_tokens} != {target_image_tokens}")
-
-    source_live = _last_image_kv(source_cache, source_image_tokens)
-    target_live = _last_image_kv(target_cache, target_image_tokens)
-    delta_live, latent_mask = _masked_latent_delta(
-        source_live,
-        target_live,
-        source_prefix_mask,
-        target_prefix_mask,
+    source_live, source_image_mask, source_function = _psa_endpoint(
+        model, source_observation, source_noisy_actions, flow_time, latent_source
     )
-
-    source_metric = _stop_tree(source_live)
-    target_metric = _stop_tree(target_live)
+    target_live, target_image_mask, target_function = _psa_endpoint(
+        model, target_observation, target_noisy_actions, flow_time, latent_source
+    )
+    delta_live, latent_mask = _masked_latent_delta(source_live, target_live, source_image_mask, target_image_mask)
     delta_metric = _stop_tree(delta_live)
-    source_cache_metric = _stop_tree(source_cache)
-    target_cache_metric = _stop_tree(target_cache)
-
-    def source_function(image_kv: KVPair) -> jax.Array:
-        cache = _replace_last_image_kv(source_cache_metric, image_kv)
-        return model.velocity_from_prefix_cache(
-            source_observation,
-            source_noisy_actions,
-            flow_time,
-            source_prefix_mask,
-            cache,
-        )
-
-    def target_function(image_kv: KVPair) -> jax.Array:
-        cache = _replace_last_image_kv(target_cache_metric, image_kv)
-        return model.velocity_from_prefix_cache(
-            target_observation,
-            target_noisy_actions,
-            flow_time,
-            target_prefix_mask,
-            cache,
-        )
 
     source_tangent, source_metric_direction, source_energy = _endpoint_metric(
         source_function,
-        source_metric,
+        _stop_tree(source_live),
         delta_metric,
         model,
         source_observation,
     )
     target_tangent, target_metric_direction, target_energy = _endpoint_metric(
         target_function,
-        target_metric,
+        _stop_tree(target_live),
         delta_metric,
         model,
         target_observation,
@@ -210,10 +222,13 @@ def compute_psa_alignment_loss(
         "psa_true_energy": jnp.mean(0.5 * source_energy + 0.5 * target_energy),
         "psa_jvp_energy_source": jnp.mean(source_energy),
         "psa_jvp_energy_target": jnp.mean(target_energy),
-        "psa_dk_rms": _masked_rms(delta_live[0], latent_mask),
-        "psa_dv_rms": _masked_rms(delta_live[1], latent_mask),
         "psa_surrogate": jax.lax.stop_gradient(surrogate),
         "psa_source_tangent_rms": jnp.sqrt(jnp.mean(jnp.square(source_tangent))),
         "psa_target_tangent_rms": jnp.sqrt(jnp.mean(jnp.square(target_tangent))),
     }
+    if latent_source == "siglip":
+        metrics["psa_dz_rms"] = _masked_rms(delta_live, latent_mask)
+    else:
+        metrics["psa_dk_rms"] = _masked_rms(delta_live[0], latent_mask)
+        metrics["psa_dv_rms"] = _masked_rms(delta_live[1], latent_mask)
     return surrogate, metrics
