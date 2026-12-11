@@ -161,7 +161,7 @@ def compute_psa_alignment_loss(
     target_actions: jax.Array,
     *,
     train: bool,
-    latent_source: LatentSource = "siglip",
+    latent_source: LatentSource = "last_kv",
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Compute the masked frozen-metric surrogate for a DTW paired batch."""
     if latent_source not in ("last_kv", "siglip"):

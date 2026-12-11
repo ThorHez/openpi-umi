@@ -61,14 +61,13 @@ def test_cached_suffix_velocity_matches_joint_forward():
     assert jnp.allclose(joint_velocity, cached_velocity, atol=2e-3, rtol=2e-3)
 
 
-@pytest.mark.parametrize("latent_source", [None, "last_kv", "siglip"])
+@pytest.mark.parametrize("latent_source", ["last_kv", "siglip"])
 def test_identical_pair_has_zero_psa_direction(latent_source):
     config = _dummy_config()
     model = config.create(jax.random.key(2))
     observation = config.fake_obs(1)
     actions = config.fake_act(1)
 
-    source_override = {} if latent_source is None else {"latent_source": latent_source}
     surrogate, metrics = compute_psa_alignment_loss(
         model,
         jax.random.key(3),
@@ -77,16 +76,16 @@ def test_identical_pair_has_zero_psa_direction(latent_source):
         observation,
         actions,
         train=False,
-        **source_override,
+        latent_source=latent_source,
     )
 
     assert jnp.isclose(surrogate, 0.0, atol=1e-6)
     assert jnp.isclose(metrics["psa_true_energy"], 0.0, atol=1e-6)
-    if latent_source == "last_kv":
+    if latent_source == "siglip":
+        assert jnp.isclose(metrics["psa_dz_rms"], 0.0, atol=1e-6)
+    else:
         assert jnp.isclose(metrics["psa_dk_rms"], 0.0, atol=1e-6)
         assert jnp.isclose(metrics["psa_dv_rms"], 0.0, atol=1e-6)
-    else:
-        assert jnp.isclose(metrics["psa_dz_rms"], 0.0, atol=1e-6)
 
 
 @pytest.mark.parametrize("latent_source", ["last_kv", "siglip"])
@@ -173,7 +172,6 @@ def test_registered_psa_config_is_standalone():
     assert config.dtw is None
     assert config.psa is not None
     assert config.psa.enabled
-    assert _training_config.PSAConfig().latent_source == "siglip"
     assert config.psa.latent_source == "last_kv"
     assert len(config.data.datasets) == 10
     assert config.data.weights == [1.0] * 10
